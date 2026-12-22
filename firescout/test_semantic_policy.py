@@ -178,7 +178,7 @@ def test_menu_digit_always_maps_to_a_valid_goal():
         {'id': 'track#2', 'kind': 'track', 'xy': [1, 1], 'temp_c': 34.0, 'conf': 0.8, 'size_m': [1.6, 0.4], 'dist_m': 2.0},
         {'id': 'F1', 'kind': 'frontier', 'xy': [5, 5], 'path_m': 6.0}]}
     n = len(choices(summ))
-    assert n == 3
+    assert n == 2                      # 'hold' is not offered while there is something to do
     for k in range(1, n + 1):
         opts = {o['id']: tuple(o['xy']) for o in summ['options']}
         g, why = SP.parse(decode(summ, k), opts, 0, 0.0, CFG)

@@ -39,20 +39,20 @@ def wrap(a: float) -> float:
 
 
 class Rig:
-    def __init__(self, sensors, drv, seed: int = 0, odom: OdomModel | None = None):
+    def __init__(self, sensors, drv, seed: int = 0, odom: OdomModel | None = None, anchor=ANCHOR):
         self.s, self.drive = sensors, drv
         self.o = odom or OdomModel()
         self.rng = np.random.default_rng(seed + 7919)
-        self.start = tuple(sensors.layout.start)
+        self.start, self.anchor = tuple(sensors.layout.start), anchor   # anchor: start point in the brain frame
         self.scale = 1.0 + float(self.rng.normal(0, self.o.scale_sigma))
         self.bias = math.radians(float(self.rng.normal(0, self.o.yaw_bias_dps_sigma)))
         self.corr = (0.0, 0.0, 0.0)   # last map correction the brain worked out from its own scans
         self._prev = (drv.travel(), drv.gyro_yaw, float(sensors.d.time))
-        self.est = [ANCHOR[0], ANCHOR[1], sensors._yaw()]   # frame axes start aligned with the world axes
+        self.est = [anchor[0], anchor[1], sensors._yaw()]   # frame axes start aligned with the world axes
 
     # -- scoring helper (ground truth in, brain frame out) --
     def to_brain(self, xy) -> tuple[float, float]:
-        return (xy[0] - self.start[0] + ANCHOR[0], xy[1] - self.start[1] + ANCHOR[1])
+        return (xy[0] - self.start[0] + self.anchor[0], xy[1] - self.start[1] + self.anchor[1])
 
     def pose_error(self) -> float:
         """Current estimate vs truth in metres (diagnostic, never given to the brain)."""

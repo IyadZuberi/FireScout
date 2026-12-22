@@ -575,6 +575,19 @@ def test_smoke_does_not_let_the_camera_see_through_walls():
     assert b.grid.scanned[b.grid.to_cell(2.8, 4.0)] and not b.grid.scanned[b.grid.to_cell(4.0, 4.0)]
 
 
+def test_console_brain_gets_estimated_pose_not_the_truth():
+    import drive
+    import rig
+    import scene
+    import sensors
+    L = scene.generate_layout(3)
+    m, d = scene.load(L)
+    drv = drive.Drive(m, d)
+    r = rig.Rig(sensors.Sensors(m, d, L, 0, False), drv, anchor=L.start)
+    scene.set_robot_pose(m, d, 3.0, 4.0, 0.0)              # moved by hand: wheels never turned
+    assert math.dist(r.observe().pose[:2], L.start) < 0.05
+
+
 def test_hot_air_triggers_retreat_before_the_robot_is_hot():
     b = Brain(12, 8, (2.0, 4.0))
     b.step(obs(pose=(2.0, 4.0, 0.0), air_c=150.0))

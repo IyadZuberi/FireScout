@@ -29,6 +29,7 @@ import brain as B
 import drive
 import model_client
 import report
+import rig
 import scene
 import sensors
 from world import World
@@ -39,6 +40,7 @@ CREW_ENTRY_S = 150.0
 SCALE = 6           # map pixels per grid cell
 DEBUG = False
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calibrator_weights.json')
+NET = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'detector_net.json')
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'detector_weights.json')  # trained on Modal
 if not os.path.exists(WEIGHTS) and os.path.exists(SHIPPED):  # first run on this laptop starts from the trained detector
     import shutil
@@ -122,10 +124,12 @@ class BrainWorker(threading.Thread):
     """Brain + labelling + logging at 10 Hz off the render thread. Sensor rendering stays on the main thread
     (OpenGL/GLFW contexts must not be driven from worker threads on Windows)."""
 
-    def __init__(self, m, d, L, seed, use_rerun):
+    def __init__(self, m, d, L, seed, use_rerun, drv):
         super().__init__(daemon=True)
         self.m, self.L, self.seed, self.use_rerun = m, L, seed, use_rerun
         self.s = sensors.Sensors(m, d, L, seed=seed)  # created on the main thread
+        # odometry + scan matching, anchored at the door so the map lines up with the drawing; no true pose reaches the brain
+        self.rig = rig.Rig(self.s, drv, seed, anchor=L.start)
         self.pending = None
         self.go = threading.Event()
         self._stop_req = False
@@ -138,6 +142,9 @@ class BrainWorker(threading.Thread):
         self.ticks = 0
         self.lat: deque = deque(maxlen=300)
         self.b = B.Brain(L.width, L.height, L.start, weights_path=WEIGHTS)  # learning carries over between missions
+        self.b.slam = B.ScanMatcher()
+        if os.path.exists(NET):
+            self.b.cal.use_net(NET)
         self.b.model = model_client.make_client(os.environ.get('FIRESCOUT_MODEL', 'off'), self.b.sem_cfg)  # off | fake | local
 
     def stop(self):
@@ -147,7 +154,7 @@ class BrainWorker(threading.Thread):
     def kick(self):
         """Main thread: read the sensors now, hand the observation to the brain thread."""
         self.s.render_rgb = self.use_rerun and self.ticks % 2 == 0
-        self.pending = self.s.observe(self.cmd.want_breath_xy)
+        self.pending = self.rig.observe(self.cmd.want_breath_xy)
         self.ready.clear()
         self.go.set()
 
@@ -478,7 +485,7 @@ def main(seed: int = 11, use_rerun: bool = False, save: str | None = None, ignit
     last_breath = -99.0
     m, d = scene.load(L)
     drv = drive.Drive(m, d)
-    w = BrainWorker(m, d, L, seed, use_rerun)
+    w = BrainWorker(m, d, L, seed, use_rerun, drv)
     if use_rerun:
         rerun_init(save)
     w.start()
@@ -503,7 +510,7 @@ def main(seed: int = 11, use_rerun: bool = False, save: str | None = None, ignit
             tm = [frame0]
             if d.time >= next_brain and w.ready.is_set():  # brain tick on the worker at 10 Hz sim time
                 if w.obs is not None:
-                    drv.set(*drive.to_body(w.cmd, w.s._yaw()))
+                    drv.set(*w.rig.command(w.cmd))
                 w.kick()
                 next_brain = d.time + BRAIN_DT
             target = sim0 + (time.perf_counter() - wall0)  # physics in real time (waits for a slow brain)

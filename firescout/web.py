@@ -27,6 +27,7 @@ import numpy as np
 import brain as B
 import drive
 import eval as E
+import model_client
 import report
 import run as R
 import scene
@@ -50,7 +51,7 @@ class Sim:
         L = self.L = scene.generate_layout(seed, preset, casualties, fires)
         self.m, self.d = scene.load(L)
         self.drive = drive.Drive(self.m, self.d)
-        self.w = R.BrainWorker(self.m, self.d, L, seed, use_rerun=False)
+        self.w = R.BrainWorker(self.m, self.d, L, seed, False, self.drive)
         self.w.start()
         self.world = R.World(self.m, self.d, L, self.w.s)
         self.rooms = [(*r, k) for r, k in zip(L.rooms, L.room_kinds)]
@@ -78,7 +79,7 @@ class Sim:
         d, w = self.d, self.w
         if d.time >= self.next_brain and w.ready.is_set():
             if w.obs is not None:
-                self.drive.set(*drive.to_body(w.cmd, w.s._yaw()))
+                self.drive.set(*w.rig.command(w.cmd))
             w.kick()
             self.next_brain = d.time + R.BRAIN_DT
         target = self.sim0 + (time.perf_counter() - self.wall0)
@@ -510,5 +511,9 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=5)
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--quit-after', type=float, default=None)
+    ap.add_argument('--agent', choices=['auto', 'local', 'off', 'fake'], default=os.environ.get('FIRESCOUT_MODEL', 'auto'),
+                    help='on-board AI planner; auto = on when this computer has the GPU and the model')
     a = ap.parse_args()
+    os.environ['FIRESCOUT_MODEL'] = model_client.auto_mode() if a.agent == 'auto' else a.agent
+    print('AI planner:', os.environ['FIRESCOUT_MODEL'], flush=True)
     serve(dict(preset=a.preset, casualties=a.casualties, fires=a.fires, seed=a.seed), a.port, a.quit_after)

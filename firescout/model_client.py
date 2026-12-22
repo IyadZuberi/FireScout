@@ -108,8 +108,9 @@ PROMPT = """You are the mission planner of a small fire-service scout robot in a
 You only choose what to investigate next - never speed, steering, confirmations, speech or anyone's medical state.
 A track is a warm blob the robot has seen; prefer the one most like a person (conf high, size about 1.7 x 0.5 m
 lying or 0.5 x 1.7 m standing, 30-40 C), unless it is a radiator, pipe or pet-sized blob. A frontier is unexplored map.
-For frontiers, prefer the one with the shortest travel unless a voice was heard in that direction.
-Camera image attached: a night-vision frame from the robot.
+For frontiers, weigh unseen floor against travel; prefer the direction of a voice; avoid ones close to a fire.
+Checking a likely person usually beats exploring, unless that person is far away and big unseen areas are close.
+Camera image attached: the robot's current view (thermal or night vision).
 Choose exactly one option. Answer with its number only.
 """
 
@@ -123,8 +124,11 @@ def choices(summary: dict) -> list[tuple[str, str | None, str]]:
             out.append(('verify_track', o['id'], f"verify {o['id']}: warm blob {o['temp_c']:.0f}C, {o['size_m'][0]}x{o['size_m'][1]} m, "
                                                  f"person-likelihood {o['conf']:.2f}, {o['dist_m']} m away"))
         else:
-            out.append(('explore_frontier', o['id'], f"explore {o['id']}: unexplored edge, {o['path_m']} m of travel"))
-    out.append(('hold', None, 'hold position and wait'))
+            out.append(('explore_frontier', o['id'], f"explore {o['id']}: unexplored edge, {o['path_m']} m of travel"
+                        + (f", {o['unseen_m2']} m2 of unseen floor there" if 'unseen_m2' in o else '')
+                        + (f", {o['fire_m']} m from a fire" if o.get('fire_m', 99) < 4 else '')))
+    if not out:       # waiting never finds anyone: only offered when there is nothing else to do
+        out.append(('hold', None, 'hold position and wait'))
     return out[:9]
 
 
@@ -145,6 +149,7 @@ class LocalVLMClient(ModelClient):
     """Local Hugging Face VLM (Qwen3-VL-2B). Loads on a background thread; until loaded, submit() is refused so the
     brain keeps using rules. One forward pass, scored over the digit tokens of the menu: never invalid output."""
     source = 'model'
+    _cache: dict = {}      # weights stay loaded between missions
 
     def __init__(self, model_name: str, timeout_s: float = 6.0):
         super().__init__(self._infer, timeout_s)
@@ -157,6 +162,9 @@ class LocalVLMClient(ModelClient):
 
     def _load(self):
         try:
+            if self.model_name in self._cache:
+                self._proc, self._m, self._digits = self._cache[self.model_name]
+                return
             import torch
             from transformers import AutoModelForImageTextToText, AutoProcessor
             self._proc = AutoProcessor.from_pretrained(self.model_name)
@@ -164,6 +172,7 @@ class LocalVLMClient(ModelClient):
                 self.model_name, dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
                 device_map='cuda' if torch.cuda.is_available() else 'cpu')
             self._digits = [self._proc.tokenizer.encode(str(i), add_special_tokens=False)[0] for i in range(1, 10)]
+            self._cache[self.model_name] = (self._proc, self._m, self._digits)
         except Exception as e:  # noqa: BLE001 - stay on rules, say why
             self.load_error = f'{type(e).__name__}: {str(e)[:100]}'
         finally:
@@ -184,6 +193,18 @@ class LocalVLMClient(ModelClient):
             logits = self._m(**inputs).logits[0, -1]
         pick = int(torch.argmax(logits[self._digits[:n]])) + 1
         return decode(summary, pick)
+
+
+def auto_mode() -> str:
+    """'local' when this computer can run the AI planner (CUDA GPU + model already downloaded), else 'off'."""
+    try:
+        import torch
+        from huggingface_hub import try_to_load_from_cache
+        from semantic_policy import load_config
+        ok = torch.cuda.is_available() and isinstance(try_to_load_from_cache(load_config()['model'], 'config.json'), str)
+        return 'local' if ok else 'off'
+    except ImportError:
+        return 'off'
 
 
 def make_client(mode: str, cfg: dict):

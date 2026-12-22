@@ -1310,8 +1310,9 @@ class Brain:
         for k in sorted((k for k in rows if k.startswith('track#')), key=lambda k: -rows[k]['conf'])[4:]:
             del rows[k]   # menu is capped: the 4 most person-like tracks
         if self._dist is not None:
-            cand = sorted((c for c in frontiers(self.grid) if np.isfinite(self._dist[c])
-                           and math.dist(self.grid.to_world(*c), (x, y)) > 0.6), key=lambda c: self._dist[c])
+            gain = self._gain() * RES * RES
+            cand = sorted((c for c in frontiers(self.grid) if np.isfinite(self._dist[c]) and gain[c] >= WORTH_AREA
+                           and math.dist(self.grid.to_world(*c), (x, y)) > 0.6), key=lambda c: -gain[c] / (self._dist[c] + TRAVEL_BIAS))
             picked: list = []
             for c in cand:
                 w = self.grid.to_world(*c)
@@ -1322,7 +1323,8 @@ class Brain:
             for k, c in enumerate(picked, 1):
                 w = self.grid.to_world(*c)
                 rows[f'F{k}'] = {'id': f'F{k}', 'kind': 'frontier', 'xy': [round(w[0], 1), round(w[1], 1)],
-                                 'path_m': round(float(self._dist[c]) * RES, 1)}
+                                 'path_m': round(float(self._dist[c]) * RES, 1), 'unseen_m2': round(float(gain[c]), 1),
+                                 'fire_m': round(min((math.dist(w, f[:2]) for f in self.fires), default=99.0), 1)}
         return rows
 
     def _sem_allows(self, tr: Track) -> bool:
@@ -1391,7 +1393,7 @@ class Brain:
         if r['kind'] == 'track':
             return (f"warm body-shaped blob {r['temp_c']:.0f}C, {r['size_m'][0]}x{r['size_m'][1]} m, "
                     f"person-likelihood {r['conf']:.2f}, {r['dist_m']} m away")
-        return f"unexplored area {r['path_m']} m away"
+        return f"unexplored area {r['path_m']} m away, about {r.get('unseen_m2', 0)} m2 unseen"
 
     def _model_submit(self) -> None:
         m = self.model

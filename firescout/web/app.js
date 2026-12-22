@@ -181,9 +181,8 @@ class Fire {
 
 // ------------------------------------------------------------------ robot model (shared with the showcase)
 export function buildRobot(withLabels = false) {
-  // Portable tracked scout in the style of fielded fire / EOD crawlers: low armoured hull on rubber tracks with
-  // front flippers, aluminium heat shield, carry handle, pan-tilt sensor head on a short mast. Dimensions in metres
-  // (hull 0.46 x 0.26 x 0.12, ~9 kg class).
+  // Portable six-wheel skid-steer scout: low armoured hull, aluminium heat shield, carry handle, pan-tilt sensor head on a short mast. Dimensions in metres
+  // (hull 0.42 x 0.26 x 0.12).
   const g = new THREE.Group();
   const M = (c, o = {}) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.55, metalness: 0.25, ...o });
   const add = (geo, mat, x, y, z, rx = 0, ry = 0, rz = 0) => {
@@ -204,19 +203,20 @@ export function buildRobot(withLabels = false) {
   const glass = M(0x0a0a0c, { roughness: 0.05, metalness: 0.9 });
   const gold = M(0xc8a24a, { roughness: 0.3, metalness: 1 });
 
-  // tracks: rubber belt (stadium shape) with cleats, drive sprocket, idler and road wheels
+  // six driven wheels on sprung arms, same layout as the MuJoCo rover (radius 0.07 m, 0.15 m apart, 0.38 m track)
+  const wheels = [];
   for (const s of [-1, 1]) {
-    const y = 0.155 * s;
-    box(0.4, 0.07, 0.1, rubber, 0, y, 0.06);
-    cylY(0.05, 0.07, rubber, 0.2, y, 0.06); cylY(0.05, 0.07, rubber, -0.2, y, 0.06);
-    for (let k = 0; k < 16; k++) box(0.012, 0.072, 0.008, M(0x1d1d1f), -0.19 + k * 0.025, y, 0.112);
-    for (const x of [-0.2, 0.2]) cylY(0.032, 0.074, steel, x, y, 0.06, 12);
-    for (const x of [-0.1, 0, 0.1]) cylY(0.026, 0.074, steel, x, y, 0.045, 12);
-    // front flippers (tilted up) - climb door sills and debris
-    const fl = new THREE.Group(); fl.position.set(0.2, y + 0.06 * s, 0.06); fl.rotation.y = -0.45;
-    const b1 = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.035, 0.06), rubber); b1.position.x = 0.1; b1.castShadow = true;
-    const w1 = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.04, 12), hiVis); w1.position.x = 0.2;
-    fl.add(b1, w1); g.add(fl);
+    for (const x of [-0.15, 0, 0.15]) {
+      const w = new THREE.Group(); w.position.set(x, 0.19 * s, 0.07);
+      const tyre = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.05, 28), rubber); tyre.castShadow = true; w.add(tyre);
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.054, 6), hiVis); w.add(hub);
+      for (let k = 0; k < 14; k++) {
+        const a = k / 14 * 6.283, t = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.052, 0.008), rubber);
+        t.position.set(0.07 * Math.cos(a), 0, 0.07 * Math.sin(a)); t.rotation.y = -a + Math.PI / 2; w.add(t);
+      }
+      w.userData.side = s; wheels.push(w); g.add(w);
+      box(0.03, 0.05, 0.02, steel, x, 0.145 * s, 0.085);
+    }
   }
   // hull: lower body + bevelled upper deck
   box(0.42, 0.24, 0.08, hull, 0, 0, 0.1);
@@ -254,13 +254,13 @@ export function buildRobot(withLabels = false) {
   cylZ(0.004, 0.2, rubber, -0.18, -0.09, 0.28, 8);
   const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.02, 0.03, 16), M(0xffa020, { emissive: 0xff8a00, emissiveIntensity: 2, transparent: true, opacity: 0.9 }));
   beacon.rotation.x = Math.PI / 2; beacon.position.set(-0.17, 0.08, 0.195); g.add(beacon);
-  g.userData = { beacon, lens, head, speaker: spk };
+  g.userData = { beacon, lens, head, speaker: spk, wheels };
   if (withLabels) {
     const L = [['Thermal camera (LWIR)', 's1', 0.2, 0.06, 0.42], ['60 GHz radar', 's2', 0.2, -0.08, 0.34],
       ['Depth + IR night camera', 's3', 0.18, 0, 0.46], ['4 microphones', 's4', 0.2, 0.13, 0.2],
       ['Speaker', 's5', -0.13, 0.08, 0.22], ['CO + O2 gas cells', 's6', 0, -0.17, 0.1],
       ['Self-temperature + battery', 's7', -0.06, 0.16, 0.12], ['Mesh radio', 's8', -0.18, -0.09, 0.4],
-      ['Flippers: climb sills', '', 0.33, 0.2, 0.1], ['Carry handle', '', -0.04, 0, 0.27]];
+      ['Six driven wheels: climb door sills', '', 0.2, 0.24, 0.1], ['Carry handle', '', -0.04, 0, 0.27]];
     for (const [t, c, x, y, z] of L) { const l = label(t, 'spec ' + c); l.position.set(x, y, z); g.add(l); }
   }
   return g;
@@ -830,7 +830,11 @@ function frame() {
     let dy = r.yaw - smooth.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
     smooth = { x: smooth.x + (r.x - smooth.x) * k, y: smooth.y + (r.y - smooth.y) * k, yaw: smooth.yaw + dy * k };
     if (!robotPose) { smooth = { ...r }; robotPose = true; }
+    const px = robot.position.x, py = robot.position.y, pr = robot.rotation.z;
     robot.position.set(smooth.x, smooth.y, 0); robot.rotation.z = smooth.yaw;
+    const fwd = (smooth.x - px) * Math.cos(smooth.yaw) + (smooth.y - py) * Math.sin(smooth.yaw);
+    const dYaw = Math.atan2(Math.sin(smooth.yaw - pr), Math.cos(smooth.yaw - pr));
+    if (Math.abs(fwd) < 0.5) for (const w of robot.userData.wheels) w.rotation.y += (fwd + w.userData.side * dYaw * 0.19) / 0.07;
     robot.userData.beacon.material.emissiveIntensity = 1 + 2 * (Math.sin(t * 8) > 0);
     robot.userData.head.rotation.z = 0.35 * Math.sin(t * 0.9);  // pan-tilt head scanning
     robot.userData.halo.scale.setScalar(1 + 0.15 * Math.sin(t * 3));

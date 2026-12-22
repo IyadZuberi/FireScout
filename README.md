@@ -1,8 +1,21 @@
 # FireScout
 
 > **Work in progress on this branch.** The robot is now a physical six-wheel skid-steer rover (motor torque, slip,
-> suspension) with wheel + gyro odometry and scan matching. The results table and robot description below, and
-> `firescout/results.md`, describe the earlier hackathon version and have not been re-measured yet.
+> suspension) that localises itself with wheel encoders, a gyro and scan matching. Fires grow and spread, smoke blinds the
+> depth camera, and the radar, gas cells and microphones have realistic faults.
+>
+> Development numbers, on **tuning** floors (simulated, 2 people per floor, 180 s; not the final held-out test):
+>
+> | | People confirmed | Pin precision |
+> |---|---|---|
+> | Hand-set person detector (100 floors) | 131/200 = 66% | 131/132 |
+> | Trained person detector (same 100 floors) | 162/200 = 81% | 162/164 |
+> | Trained detector, rules choose the next goal (60 floors) | 95/120 = 79% | 95/96 |
+> | Trained detector, on-board AI planner chooses (same 60 floors) | 99/120 = 83% | 99/100 |
+>
+> The detector gain is clear (+15.5 points, 95% CI +9.5 to +22.0). The AI planner gain is **not** statistically clear
+> (+3.3 points, 95% CI -1.7 to +8.3). The results table further down and `firescout/results.md` describe the earlier
+> hackathon version.
 
 **An autonomous scout robot that searches a smoke-filled building for people before firefighters go in.**
 Built for the AgentVerse 2026 Robotics track. Simulator: **MuJoCo** (physics, sensors, agent). Live view: a browser

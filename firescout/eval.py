@@ -93,6 +93,13 @@ def baseline_time(L: scene.Layout, crew_delay_s: float = CREW_DELAY_S, speed_mps
 TUNABLE = ('VERIFY_CONF', 'REJECT_CONF', 'PIN_CONF', 'BREATH_SAMPLES', 'BREATH_RANGE', 'VERIFY_TIMEOUT', 'SPEED')
 
 
+def thermal_frame(th: np.ndarray) -> np.ndarray:
+    """What the AI planner looks at in the headless run: the robot's thermal camera in false colour (RGB)."""
+    import cv2
+    norm = np.clip((th - 15) / 105 * 255, 0, 255).astype(np.uint8)
+    return cv2.resize(cv2.applyColorMap(norm, cv2.COLORMAP_INFERNO)[:, :, ::-1], (320, 240)).copy()
+
+
 def moving_score(b, people, log) -> None:
     """Record who each new pin points at, using where people are NOW (they may walk out later)."""
     for tr in b.tracker.tracks:
@@ -153,6 +160,8 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         b.model = model_client.make_client(model, b.sem_cfg)
         while getattr(b.model, '_loading', False):
             time.sleep(0.5)
+        if getattr(b.model, 'load_error', ''):
+            raise RuntimeError('model did not load: ' + b.model.load_error)   # never report a rules run as a model run
     world = WORLD.World(m, d, L, s)
     idx = [i for i, t in enumerate(L.things) if t.kind == 'casualty']
     frame = rig.to_brain if honest else (lambda c: c)   # score in the brain's own frame: drift shows up as pin error
@@ -160,13 +169,17 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
     moved, log, rows = [False] * len(cas), {}, []
     cmd = B.Command(0, 0, 0)
     steps = int(round(DT / m.opt.timestep))
-    err, hottest = [], 0.0
+    err, hottest, ms, breach = [], 0.0, [], None
     lat, breaches, t_first, t_found, dist_m, last = [], 0, None, [None] * len(cas), 0.0, s._robot_xy()
     tick0 = time.perf_counter()
     while d.time < t_max:
         o = rig.observe(cmd.want_breath_xy) if honest else s.observe(cmd.want_breath_xy)
+        if b.model is not None and b._ticks % 5 == 0:
+            b.model_image = thermal_frame(o.thermal)
         cmd = b.step(o)
         lat.append(b.timings['total'])
+        if b.sem_ms and (not ms or ms[-1] != b.sem_ms):
+            ms.append(b.sem_ms)
         hottest = max(hottest, o.self_temp_c)
         rxy = s._robot_xy()
         world.grow()
@@ -192,6 +205,12 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         dist_m, last = dist_m + math.dist(rxy, last), rxy
         if any(math.dist(rxy, f) < 0.8 for f, _ in s._fires()):
             breaches += 1
+            if breach is None:   # context for debugging, from ground truth
+                fi, fd = min(((i, math.dist(rxy, s._thing_xy(i))) for i, T in s.temp_by_thing.items() if T >= sensors.FIRE_MIN_C), key=lambda q: q[1])
+                f = frame(s._thing_xy(fi))
+                breach = dict(t=round(d.time, 1), mode=b.mode, fire=L.things[fi].kind, dist=round(fd, 2), lit_at=round(world.t_lit[fi], 1),
+                              known=any(math.dist(f, k[:2]) < 1.0 for k in b.fires), upright=round(float(d.xmat[s.scout_body][8]), 2),
+                              speed=round(float(np.linalg.norm(d.qvel[:2])), 2), asked=round(math.hypot(cmd.vx, cmd.vy), 2))
         if t_first is None and any(tr.state == 'pinned' and any(math.dist(tr.xy, c) <= FOUND_M for c in now)
                                    for tr in b.tracker.tracks):
             t_first = round(d.time, 1)
@@ -216,14 +235,14 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
                 t_first_casualty=t_first, found=found, total_casualties=len(cas),
                 t_found=t_found, outcomes=['found' if h else outcome(b, c) for h, c in zip(hit, cas)], evacuated=world.evacuated,
                 fires=sum(T >= sensors.FIRE_MIN_C for T in s.temp_by_thing.values()), dist_m=round(dist_m, 1), end_mode=b.mode, max_self_c=round(hottest, 1),
-                false_pins=false_pins, possible=possible, heat_breaches=breaches,
+                false_pins=false_pins, possible=possible, heat_breaches=breaches, first_breach=breach,
                 scanned_pct=round(100.0 * (b.grid.scanned & (b.grid.occ == 0)).sum() / max(1, (b.grid.occ == 0).sum()), 1),
                 loop_ms_p50=round(float(np.percentile(lat, 50)), 1), loop_ms_p95=round(float(np.percentile(lat, 95)), 1),
                 baseline_t=(lambda bt: None if bt is None else round(bt, 1))(baseline_time(L)),
                 never_clear=not any('clear' in str(c).lower() for c in b.cards),
                 guard_stops=b.guard_stops,
                 model_calls=getattr(b.model, 'calls', 0), model_goals=sum(c.rule.endswith('-goal') for c in b.cards if c.kind == 'MODEL'),
-                fallbacks=b.fallbacks,
+                fallbacks=b.fallbacks, model_ms=round(float(np.median(ms)), 0) if ms else None,
                 rows=rows if dataset else None)
 
 

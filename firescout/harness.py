@@ -27,6 +27,7 @@ T_MAX = 180.0
 # variant name -> kwargs for eval.run_episode. Add variants here; never edit a variant after it has been reported.
 VARIANTS: dict[str, dict] = {
     'rules': {},   # current rule planner, no model layer
+    'agent': {'model': 'local'},   # Qwen3-VL-2B chooses the next goal; rules carry it out
     'hand_detector': {'net': False},   # ablation: hand-set person score instead of the trained one
     'no_slam': {'slam': False},   # ablation: raw wheel + gyro odometry
 }
@@ -46,7 +47,7 @@ def floors(split: str) -> list[tuple[int, str]]:
 
 
 CODE = ('scene.py', 'world.py', 'drive.py', 'sensors.py', 'rig.py', 'brain.py', 'detector.py', 'eval.py',
-        'splits.json', 'detector_net.json')
+        'splits.json', 'detector_net.json', 'model_client.py', 'semantic_policy.py', 'policy_config.json')
 
 
 def code_version() -> str:
@@ -99,7 +100,8 @@ def run(variant: str, split: str, workers: int = 2, limit: int | None = None, mo
         todo = todo[:limit]
     if modal:      # same code (hash checked), more machines; offline evaluation only, never the robot's decisions
         import modal as M
-        fn = M.Function.from_name('firescout-offline', 'harness_floor')
+        gpu = VARIANTS[variant].get('model') == 'local'
+        fn = M.Function.from_name('firescout-agent' if gpu else 'firescout-offline', 'agent_floor' if gpu else 'harness_floor')
         jobs = [(variant, s, p, sp['n_casualties_eval'], code_version()) for s, p in todo]
         with open(path(variant, split), 'a', encoding='utf-8') as fh:
             for r in fn.map(jobs, order_outputs=False, return_exceptions=True):
