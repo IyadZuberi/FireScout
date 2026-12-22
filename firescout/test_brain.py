@@ -533,3 +533,22 @@ def test_checks_the_near_likely_person_before_a_far_speck():
     assert b._pick_verify([speck])[0] is None            # still floor to search: not worth an 8 m drive yet
     speck.responsive = True
     assert b._pick_verify([speck])[0] is speck           # but a voice is
+
+
+def test_merged_track_does_not_block_all_later_checks():
+    b = Brain(12, 8, (2.0, 4.0))
+    b.verify_id = 77                                        # the track being checked was merged into another one
+    th, dp = person_frame()
+    for k in range(6):
+        b.step(obs(t=k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp))
+    assert b.verify_id == b.tracker.tracks[0].id and b.mode == 'VERIFY'
+
+
+def test_escape_route_never_goes_closer_to_the_fire():
+    g = Grid(8, 6)
+    g.occ[:] = 0
+    fire = (4.0, 3.0, 600.0)
+    here = (3.3, 3.0)                                       # already inside the keep-out ring
+    c = cost_map(g, fires=[fire], escape_from=here)
+    p = astar(c, g.to_cell(*here), g.to_cell(7.0, 3.0))
+    assert p and min(math.dist(g.to_world(*q), fire[:2]) for q in p) >= 0.5

@@ -94,9 +94,10 @@ def integrate_ranges(grid: Grid, pose, ranges, max_range: float = 6.0) -> None:
 FIRE_KEEP_OUT, FIRE_AVOID = 0.9, 2.0   # m from a fire seat: never planned through / increasingly expensive
 
 
-def cost_map(grid: Grid, no_go_c: float = NO_GO_C, fires=(), escape: bool = False) -> np.ndarray:
+def cost_map(grid: Grid, no_go_c: float = NO_GO_C, fires=(), escape_from=None) -> np.ndarray:
     """Traversal cost per cell; np.inf = forbidden (wall, inflated wall, or > no_go_c). `fires` adds clearance around
-    known fire seats. `escape` makes heat very expensive instead of forbidden: a robot already in it must get out."""
+    known fire seats. `escape_from` (x, y) opens a way out for a robot already in heat: hot cells
+    cost a lot instead of being forbidden, but never cells nearer to a fire than the robot is now."""
     heat_eff = np.maximum(grid.heat, cv2.GaussianBlur(grid.heat, (0, 0), 0.5 / grid.res))
     cost = 1.0 + np.maximum(0.0, (heat_eff - 40.0) / 50.0) + grid.gas / 500.0
     cost = np.where(grid.occ == -1, 1.5 + cost - 1.0, cost)
@@ -104,14 +105,17 @@ def cost_map(grid: Grid, no_go_c: float = NO_GO_C, fires=(), escape: bool = Fals
     cost += 4.0 * np.clip((0.5 - wall_d) / (0.5 - ROBOT_R), 0.0, 1.0)   # prefer the middle of corridors and doorways
     known = cv2.dilate((grid.occ == 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     hot = heat_eff > no_go_c
+    core = np.zeros_like(hot)
     if fires:
         yy, xx = np.mgrid[0:grid.rows, 0:grid.cols]
         fd = np.min([np.hypot((xx + 0.5) * grid.res - f[0], (yy + 0.5) * grid.res - f[1]) for f in fires], axis=0)
         cost += 15.0 * np.clip((FIRE_AVOID - fd) / (FIRE_AVOID - FIRE_KEEP_OUT), 0.0, 1.0) ** 2
         hot |= fd < FIRE_KEEP_OUT
-    if escape:
+        if escape_from is not None:
+            core = fd < min(FIRE_KEEP_OUT, min(math.dist(escape_from, f[:2]) for f in fires) - grid.res)
+    if escape_from is not None:
         cost[hot] += 60.0
-        hot = np.zeros_like(hot)
+        hot = core
     cost[(wall_d < ROBOT_R) | hot | ~known] = np.inf      # never plan far into unseen space
     return cost.astype(np.float32)
 
@@ -438,11 +442,13 @@ BREATH_OK = 0.5
 BREATH_RANGE = 2.5
 BREATH_SAMPLES = 20  # ~1 s of radar micro-motion before deciding
 VERIFY_TIMEOUT = 12.0     # s on top of the time needed to drive there
+POSSIBLE_RETRY_S = 30.0   # floor searched: go back to people whose breathing was not confirmed the first time
 VERIFY_DETOUR = 5.0       # m of driving accepted to check someone while there is still floor to search
 SELF_TEMP_LIMIT = 60.0
 SPEED = 0.4
 GAIN_R = 3.0              # m: floor one stop can thermally scan (camera useful range 4 m)
 TRAVEL_BIAS = 4.0 / RES    # cells (4 m): how much travel is accepted for a bigger payoff
+WORTH_AREA = 0.6          # m2 of unseen floor that makes a search goal worth driving to before checking people
 LOOK_AREA = 1.2           # m2 of unseen floor in direct reach that is worth turning the camera to
 SLOW_SPEED = 0.2
 FAST_SPEED = 0.7          # known, scanned, cool route: move fast
@@ -498,7 +504,7 @@ def inverse(a):
 class ScanMatcher:
     """Cancels odometry drift: slides the current scan (radar echoes + the depth camera's horizon line) over the
     robot's own wall map and keeps the small shift that lines up best. No outside reference is used."""
-    MIN_WALL, MIN_POINTS, MIN_SCORE, GAIN = 1.5, 40, 0.35, 0.4
+    MIN_WALL, MIN_POINTS, MIN_SCORE, GAIN = 1.5, 30, 0.3, 0.5
 
     def __init__(self):
         self.corr = (0.0, 0.0, 0.0)
@@ -506,7 +512,7 @@ class ScanMatcher:
         a = np.radians([-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5])
         s = np.arange(-3, 4) * 0.03
         self.cand = np.array([(dx, dy, da) for da in a for dx in s for dy in s])
-        self.cost = 0.02 * (np.hypot(self.cand[:, 0], self.cand[:, 1]) / 0.09 + np.abs(self.cand[:, 2]) / a[-1])
+        self.cost = 0.01 * (np.hypot(self.cand[:, 0], self.cand[:, 1]) / 0.09 + np.abs(self.cand[:, 2]) / a[-1])
 
     @staticmethod
     def points(obs) -> np.ndarray:
@@ -529,6 +535,14 @@ class ScanMatcher:
         field = cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 0.9)
         field /= max(1e-6, float(field.max()))
         x, y, yaw = compose(self.corr, obs.pose)
+        near = cv2.dilate(walls.astype(np.uint8), np.ones((5, 5), np.uint8))
+        ci = ((y + math.sin(yaw) * pts[:, 0] + math.cos(yaw) * pts[:, 1]) / grid.res).astype(int)
+        cj = ((x + math.cos(yaw) * pts[:, 0] - math.sin(yaw) * pts[:, 1]) / grid.res).astype(int)
+        ok = (ci >= 0) & (cj >= 0) & (ci < grid.rows) & (cj < grid.cols)
+        ok[ok] = near[ci[ok], cj[ok]] > 0
+        pts = pts[ok]
+        if len(pts) < self.MIN_POINTS:
+            return
         a = yaw + self.cand[:, 2:3]
         px = x + self.cand[:, :1] + np.cos(a) * pts[:, 0] - np.sin(a) * pts[:, 1]
         py = y + self.cand[:, 1:2] + np.sin(a) * pts[:, 0] + np.cos(a) * pts[:, 1]
@@ -537,7 +551,7 @@ class ScanMatcher:
         score = hit - self.cost
         k = int(np.argmax(score))
         still = int(np.argmin(self.cost))
-        if hit[k] < self.MIN_SCORE or score[k] <= score[still] + 0.005:
+        if hit[k] < self.MIN_SCORE or score[k] <= score[still] + 0.002:
             return
         dx, dy, da = self.cand[k] * self.GAIN
         self.corr = compose((x + dx, y + dy, _wrap(yaw + da)), inverse(obs.pose))
@@ -624,6 +638,7 @@ class Brain:
         self.speed = 0.0
         self.speed_why = ''
         self._look_yaw = None
+        self._crumbs = False     # only scraps of unseen floor are left
         self.guard_stops = 0   # ticks where the proximity guard cut motion (shown in evaluation)
         self.rescue_order: list[Track] = []
         self._last_hear = -99.0
@@ -838,6 +853,15 @@ class Brain:
                             lambda xy: bool(sees_down_to(xy[0], xy[1], 0.2, obs.depth, obs.pose, obs.pitch, tol=0.5)))
         self._hear(obs)
         vt = self.track(self.verify_id) if self.verify_id else None
+        if vt is None:
+            self.verify_id = None            # its track was merged into another one: do not wait for it for ever
+        for tr in self.tracker.tracks:       # nobody stays parked in 'verify' without the robot working on them
+            if tr.state == 'verify' and tr.id != self.verify_id and tr.ic is None:
+                if tr.breath_n < BREATH_SAMPLES:
+                    tr.state = 'candidate'
+                elif self._crumbs and self.t - self._verify_fail.setdefault(tr.id, self.t) >= POSSIBLE_RETRY_S:
+                    tr.state, tr.breath, tr.breath_n, tr.verify_tries = 'candidate', None, 0, 2
+                    self._verify_fail[tr.id] = self.t - 10.0
         if vt is not None and obs.breath is not None:
             vt.breath_n += 1
             vt.breath = (vt.breath or 0.0) + (obs.breath - (vt.breath or 0.0)) / vt.breath_n
@@ -893,7 +917,7 @@ class Brain:
         t2 = time.perf_counter()
 
         # ---- safety gate + planning
-        cost = cost_map(g, fires=self.fires, escape=self.mode == 'RETREAT')
+        cost = cost_map(g, fires=self.fires, escape_from=(x, y) if self.mode == 'RETREAT' else None)
         free_escape(cost, g, here)
         blocked = any(not np.isfinite(cost[c]) for c in self.path)
         if self._dist is None or blocked or self._ticks % 5 == 1:  # 4 Hz global plan, instant on block
@@ -1012,7 +1036,7 @@ class Brain:
                           'retreating to coolest known area', rule)
                 self.mode = 'RETREAT'
                 self.verify_id = None
-                cost = cost_map(g, fires=self.fires, escape=True)     # replan at once with an open way out
+                cost = cost_map(g, fires=self.fires, escape_from=(x, y))     # replan at once with an open way out
                 free_escape(cost, g, here)
                 self._dist, self._parent = dist, parent = dijkstra(cost, here)
             target = self.start_cell if obs.battery < 0.15 else self._coolest(here, dist)
@@ -1107,6 +1131,12 @@ class Brain:
                 else:  # the frontier moved or became unreachable/no-go while the model was thinking
                     self.sem_goal, self.sem_source = None, 'rules'
                     self._fallback('target_invalid')
+            if self.ic_area is None and goal_mask.any():
+                big = goal_mask & (self._gain() * RES * RES >= WORTH_AREA)
+                self._crumbs = not big.any()
+                goal_mask = goal_mask if self._crumbs else big
+            else:
+                self._crumbs = not goal_mask.any()
             if model_target is None and hint is None and self.ic_area is None:
                 turn = self._look(obs)
                 if turn is not None:
@@ -1312,7 +1342,8 @@ class Brain:
             m = float(box.min()) * RES if box.size else math.inf
             if not math.isfinite(m):
                 continue
-            if m > VERIFY_DETOUR and not tr.responsive and self._no_target == 0 and self._sem_pref != tr.id:
+            if (m > VERIFY_DETOUR and tr.conf < 0.85 and not tr.responsive and not self._crumbs and self._no_target == 0
+                    and self._sem_pref != tr.id):
                 continue
             u = tr.conf + 0.3 * tr.responsive - 0.08 * m - 0.1 * tr.verify_tries
             if u > best_u:
@@ -1349,17 +1380,21 @@ class Brain:
     def _best_frontier(self, goal_mask, dist):
         """Fast human search: the frontier whose arrival thermally scans the most new floor per cell of travel
         (information gain / cost). Silent people cannot be heard, so thermal coverage is what finds them."""
-        g = self.grid
-        reach = (g.occ == 0).astype(np.uint8)
-        for _ in range(int(0.75 / RES)):               # unseen space counts only where it is not behind a known wall
-            reach = cv2.dilate(reach, np.ones((3, 3), np.uint8)) * (g.occ != 1)
-        unscanned = ((~g.scanned) & (reach > 0)).astype(np.float32)
-        k = 2 * int(GAIN_R / RES) + 1
-        gain = cv2.boxFilter(unscanned, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+        gain = self._gain()
         score = np.where(goal_mask, gain / (dist + TRAVEL_BIAS), -np.inf)
         if not np.isfinite(score).any() or float(score.max()) <= 0.0:   # nothing to gain: fall back to nearest
             return tuple(int(v) for v in np.unravel_index(np.argmin(np.where(goal_mask, dist, np.inf)), dist.shape))
         return tuple(int(v) for v in np.unravel_index(np.argmax(score), score.shape))
+
+    def _gain(self) -> np.ndarray:
+        """Per cell: how many unseen floor cells lie within GAIN_R of it."""
+        g = self.grid
+        reach = (g.occ == 0).astype(np.uint8)
+        for _ in range(int(0.75 / RES)):               # unseen space counts only where it is not behind a known wall
+            reach = cv2.dilate(reach, np.ones((3, 3), np.uint8)) * (g.occ != 1)
+        unscanned = ((~g.scanned) & ~g.tried & (reach > 0)).astype(np.float32)
+        k = 2 * int(GAIN_R / RES) + 1
+        return cv2.boxFilter(unscanned, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
 
     def _coolest(self, here, dist):
         """Coolest reachable cell near here. Air heat falls off with distance from the fires it has seen."""
