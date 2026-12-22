@@ -46,6 +46,23 @@ def harness_floor(job) -> dict:
     return J.loads(J.dumps(H._one(tuple(args)), default=float))
 
 
+@app.function(cpu=1, memory=1536, timeout=1200, max_containers=40)
+def detector_rows(job) -> list:
+    """Training rows for detector.py from one mission, flown with the hand-set detector."""
+    import json as J
+    import sys
+    sys.path.insert(0, '/root/firescout')
+    import cv2
+    import eval as E
+    import harness as H
+    seed, preset, n, code = job
+    if H.code_version() != code:
+        raise RuntimeError('deployed code differs from local: run modal deploy modal_jobs.py')
+    cv2.setNumThreads(1)
+    r = E.run_episode(seed, 180.0, dataset=True, preset=preset, n_casualties=n, net=False)
+    return J.loads(J.dumps([{**x, 'seed': seed, 'n': n} for x in r['rows']], default=float))
+
+
 def _score(rows):
     found = sum(r['found'] for r in rows)
     total = sum(r['total_casualties'] for r in rows)

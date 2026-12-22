@@ -31,7 +31,7 @@ ANCHOR = (2.0, 8.0)               # where the robot is switched on, in the brain
 class OdomModel:
     scale_sigma: float = 0.01        # per-episode wheel-radius calibration error, 1 sigma (slip comes from physics)
     yaw_bias_dps_sigma: float = 0.05 # per-episode gyro bias, deg/s, 1 sigma (about 9 deg after 180 s)
-    yaw_noise_deg: float = 0.1       # per-step heading noise, deg
+    yaw_noise_deg: float = 0.1       # heading random walk, deg per 0.05 s
 
 
 def wrap(a: float) -> float:
@@ -65,7 +65,7 @@ class Rig:
         travel, gyro, t = self.drive.travel(), self.drive.gyro_yaw, float(self.s.d.time)
         ptravel, pgyro, pt = self._prev
         step = (travel - ptravel) * self.scale
-        dyaw = gyro - pgyro + self.bias * (t - pt) + math.radians(float(self.rng.normal(0, self.o.yaw_noise_deg)))
+        dyaw = gyro - pgyro + self.bias * (t - pt) + math.radians(float(self.rng.normal(0, self.o.yaw_noise_deg * math.sqrt(max(0.0, t - pt) / 0.05))))
         mid = self.est[2] + dyaw / 2
         self.est[0] += math.cos(mid) * step
         self.est[1] += math.sin(mid) * step

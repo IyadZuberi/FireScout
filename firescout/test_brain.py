@@ -193,7 +193,7 @@ def test_verify_requests_breath_then_pins():
     for k in range(4):
         cmd = b.step(obs(t=k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp))
     assert b.mode == 'VERIFY' and cmd.want_breath_xy is not None
-    for k in range(20):  # ~1 s of radar breathing samples
+    for k in range(45):  # radar breathing samples
         b.step(obs(t=0.25 + k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp, breath=0.9))
     assert any(c.kind == 'PIN' for c in b.cards)
     assert any(tr.state == 'pinned' for tr in b.tracker.tracks)
@@ -204,7 +204,7 @@ def test_no_breath_keeps_possible_not_dropped():
     th, dp = person_frame()
     for k in range(4):
         b.step(obs(t=k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp))
-    for k in range(20):
+    for k in range(41):
         b.step(obs(t=0.25 + k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp, breath=0.1))
     tr = [t for t in b.tracker.tracks if t.kind == 'warm'][0]
     assert tr.state in ('candidate', 'verify') and tr.verify_tries == 1  # kept, re-checked from another angle
@@ -552,3 +552,30 @@ def test_escape_route_never_goes_closer_to_the_fire():
     c = cost_map(g, fires=[fire], escape_from=here)
     p = astar(c, g.to_cell(*here), g.to_cell(7.0, 3.0))
     assert p and min(math.dist(g.to_world(*q), fire[:2]) for q in p) >= 0.5
+
+
+# ---------------------------------------------------------------- smoke
+def test_person_is_still_located_when_smoke_blinds_the_depth_camera():
+    from brain import CAM_FWD, CAM_H, fuse_depth
+    fx = 80 / math.tan(math.radians(57) / 2)
+    dist = 2.0
+    th = np.full((120, 160), 20, np.float32)
+    bottom = int(60 + CAM_H / dist * fx)                   # a body on the floor 2 m from the camera
+    th[bottom - 16:bottom, 30:130] = 36
+    blind = np.full((120, 160), np.nan, np.float32)
+    ranges = np.full(36, 6.0)                              # the body is too low / too soft for this radar ray
+    b = detect_blobs(th, fuse_depth(blind, ranges), (0, 0, 0), valid=np.isfinite(blind))[0]
+    assert abs(b.xy[0] - (dist + CAM_FWD)) < 0.25
+
+
+def test_smoke_does_not_let_the_camera_see_through_walls():
+    b = Brain(12, 8, (2.0, 4.0))
+    rng = np.full(36, 1.0, np.float32)                     # walls 1 m away all round, depth camera blind
+    b.step(obs(pose=(2.0, 4.0, 0.0), depth=np.full((120, 160), np.nan, np.float32), ranges=rng))
+    assert b.grid.scanned[b.grid.to_cell(2.8, 4.0)] and not b.grid.scanned[b.grid.to_cell(4.0, 4.0)]
+
+
+def test_hot_air_triggers_retreat_before_the_robot_is_hot():
+    b = Brain(12, 8, (2.0, 4.0))
+    b.step(obs(pose=(2.0, 4.0, 0.0), air_c=150.0))
+    assert b.mode == 'RETREAT'

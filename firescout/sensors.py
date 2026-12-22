@@ -23,6 +23,12 @@ BREATH_RANGE = 3.0
 COMMS_RANGE = 9.0
 H, W = 120, 160
 GEOM_T = int(mujoco.mjtObj.mjOBJ_GEOM)   # int: comparing arrays with the enum itself is ~1000x slower
+SMOKE_K = 1.6                # 1/m, extinction near a fire at robot height once the smoke has fully banked down
+DEPTH_OPTICAL = 2.0          # the active-IR depth camera reaches this many extinction lengths, then returns nothing
+RADAR_DROP, RADAR_GHOST = 0.03, 0.01   # chance per ray of no echo / of a false nearer echo (multipath)
+GAS_TAU_S = 15.0             # electrochemical cell response time
+SELF_NOISE_DB = 38.0         # motors, at the robot's own microphones while driving
+FIRE_NOISE_DB = 50.0         # crackle at 1 m
 BREATH_DROP0, BREATH_DROP1 = 0.05, 0.15   # per-sample dropout probability at contact / at BREATH_RANGE
 BREATH_PET = 0.45        # mean sample from a warm pet in the beam (weak, irregular breather)
 BREATH_VIB_P = 0.10      # chance a radiator/pipe in the beam produces a breathing-like sample
@@ -44,6 +50,7 @@ class Observation:
     breath: float | None = None
     o2_pct: float = 20.9
     pitch: float = 0.0   # rad, nose up (IMU)
+    air_c: float = 20.0  # air temperature at the hull (thermocouple)
     voices: list = None  # [(bearing rad relative to heading, level dB)] from the 4-mic array
 
     def __post_init__(self):
@@ -58,6 +65,8 @@ class Sensors:
         self.r = mujoco.Renderer(model, H, W)
         self.render_rgb = render_rgb
         self.force_comms_drop = False
+        self.smoke_fill = 0.0      # 0..1, set by world.World as smoke banks down
+        self._co, self._o2_now = 0.0, 20.9
         self.self_temp = 25.0
         self.battery = 1.0
         self._last_t = data.time
@@ -81,7 +90,7 @@ class Sensors:
         self.vopt.geomgroup[MESH_GROUP] = 0
         self.vopt_rgb.geomgroup[MESH_GROUP] = 1
         self.ray_groups = np.array([1, 0, 0, 1, 0, 0], np.uint8)  # walls/people/debris + box colliders
-        self.los_groups = np.array([1, 0, 1, 1, 1, 1], np.uint8)  # everything except wheels and flames
+        self.los_groups = np.array([1, 0, 0, 1, 1, 1], np.uint8)  # everything except wheels, flames and smoke
         fy = (H / 2) / math.tan(math.radians(model.cam_fovy[self.cam]) / 2)
         u, v = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
         self._ray_cam = np.stack([(u - W / 2) / fy, -(v - H / 2) / fy, -np.ones_like(u)], -1)  # per-pixel, z=-1
@@ -153,10 +162,17 @@ class Sensors:
         surface = np.where(ids >= 0, self.geom_thing[np.clip(ids, 0, None)] < 0, True)
         pts = self.d.cam_xpos[self.cam] + (self._ray_cam * depth[..., None]) @ self.d.cam_xmat[self.cam].reshape(3, 3).T
         thermal = np.where(surface, np.maximum(thermal, self._heat_field(pts)), thermal)
+        depth = np.where(depth > self.depth_reach(), np.nan, depth)   # smoke: no return, long-wave thermal is unaffected
         thermal = np.minimum(thermal, 450.0)  # Lepton 3.5 saturates at ~450 C (low-gain scene range)
         thermal = cv2.GaussianBlur(thermal.astype(np.float32), (5, 5), 0)
         thermal = (thermal + self.rng.normal(0, 0.5, thermal.shape)).astype(np.float32)
         return thermal, depth
+
+    def depth_reach(self) -> float:
+        """Metres the depth camera can see through the smoke here. Engineered model, not CFD."""
+        near = min((math.dist(self._robot_xy(), f) for f, _ in self._fires()), default=99.0)
+        k = 0.1 + SMOKE_K * self.smoke_fill ** 1.5 * math.exp(-near / 8.0)
+        return DEPTH_OPTICAL / k
 
     def _heat_field(self, pts: np.ndarray) -> np.ndarray:
         """Surface temperature near fires: radiant/convective falloff + hot gas layer under the ceiling."""
@@ -186,6 +202,10 @@ class Sensors:
         raw = dist.astype(np.float32)
         raw = np.where((raw < 0) | (raw > MAX_RANGE), MAX_RANGE, raw)
         noisy = raw + self.rng.normal(0, 0.05, 36)
+        u = self.rng.random(36)
+        noisy = np.where(u < RADAR_DROP, MAX_RANGE, noisy)
+        ghost = (u > 1 - RADAR_GHOST) & (raw > 1.0)
+        noisy = np.where(ghost, self.rng.uniform(0.5, 1.0, 36) * raw, noisy)
         return np.clip(noisy, 0.05, MAX_RANGE).astype(np.float32)
 
     def _gas(self, xy):
@@ -202,6 +222,10 @@ class Sensors:
         the mic array reports bearing (+/-0.15 rad noise) relative to the robot heading when level > 30 dB."""
         out = []
         t = float(self.d.time)
+        moving = float(np.linalg.norm(self.d.qvel[:2])) > 0.1
+        noise = 10 * math.log10(1 + (10 ** (SELF_NOISE_DB / 10) if moving else 0)
+                                + sum(10 ** ((FIRE_NOISE_DB - 20 * math.log10(max(0.5, math.dist(xy, f)))) / 10)
+                                      for f, _ in self._fires()))
         for i, th in enumerate(self.layout.things):
             if th.kind != 'casualty' or not th.responsive or (t + 2.3 * i) % 7.0 >= 2.0:
                 continue
@@ -210,7 +234,7 @@ class Sensors:
                 continue
             dist = max(0.3, math.dist(xy, p))
             db = 70.0 - 20 * math.log10(dist) - (0.0 if self._los(xy, p) else 12.0) + float(self.rng.normal(0, 1))
-            if db > 30.0:
+            if db > max(30.0, noise):
                 b = math.atan2(p[1] - xy[1], p[0] - xy[0]) - self._yaw() + float(self.rng.normal(0, 0.15))
                 out.append((math.atan2(math.sin(b), math.cos(b)), db))
         return out
@@ -276,6 +300,9 @@ class Sensors:
         t_local = AMBIENT_C + sum((T - AMBIENT_C) * math.exp(-math.dist(xy, f) / 0.8) for f, T in self._fires())
         self.self_temp += dt * 0.05 * (t_local - self.self_temp)
         self.battery = max(0.0, self.battery - dt / 600.0)
+        lag = 1.0 - math.exp(-dt / GAS_TAU_S) if dt > 0 else 1.0
+        self._co += lag * (self._gas(xy) - self._co)
+        self._o2_now += lag * (self._o2(xy) - self._o2_now)
         thermal, depth = self._thermal_and_depth()
         pose = (xy[0] + float(self.rng.normal(0, 0.02)), xy[1] + float(self.rng.normal(0, 0.02)),
                 self._yaw() + float(self.rng.normal(0, 0.01)))
@@ -283,8 +310,8 @@ class Sensors:
         comms = not self.force_comms_drop and math.dist(xy, self.layout.start) <= reach
         return Observation(
             t=float(self.d.time), pose=pose, thermal=thermal, depth=depth, ranges=self._ranges(),
-            gas_ppm=self._gas(xy), comms=comms, self_temp_c=self.self_temp, battery=self.battery,
+            gas_ppm=self._co, air_c=t_local + float(self.rng.normal(0, 1)), comms=comms, self_temp_c=self.self_temp, battery=self.battery,
             rgb=self._rgb() if self.render_rgb else None,
             breath=self._breath(want_breath_xy) if want_breath_xy is not None else None,
             pitch=math.asin(float(np.clip(self.d.xmat[self.scout_body][6], -1, 1))) + float(self.rng.normal(0, 0.005)),
-            o2_pct=self._o2(xy), voices=self._voices(xy))
+            o2_pct=self._o2_now, voices=self._voices(xy))

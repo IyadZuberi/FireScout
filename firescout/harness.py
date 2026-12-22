@@ -27,6 +27,7 @@ T_MAX = 180.0
 # variant name -> kwargs for eval.run_episode. Add variants here; never edit a variant after it has been reported.
 VARIANTS: dict[str, dict] = {
     'rules': {},   # current rule planner, no model layer
+    'hand_detector': {'net': False},   # ablation: hand-set person score instead of the trained one
     'no_slam': {'slam': False},   # ablation: raw wheel + gyro odometry
 }
 
@@ -44,13 +45,16 @@ def floors(split: str) -> list[tuple[int, str]]:
     return [(seed, pre[seed % len(pre)]) for seed in range(lo, hi + 1)]
 
 
-CODE = ('scene.py', 'drive.py', 'sensors.py', 'rig.py', 'brain.py', 'eval.py', 'splits.json')
+CODE = ('scene.py', 'world.py', 'drive.py', 'sensors.py', 'rig.py', 'brain.py', 'detector.py', 'eval.py',
+        'splits.json', 'detector_net.json')
 
 
 def code_version() -> str:
     """Hash of everything that can change a result. Rows from different code never share a file."""
     h = hashlib.sha256()
     for f in CODE:
+        if not os.path.exists(os.path.join(HERE, f)):
+            continue
         with open(os.path.join(HERE, f), 'rb') as fh:
             h.update(fh.read().replace(b'\r\n', b'\n'))
     return h.hexdigest()[:8]

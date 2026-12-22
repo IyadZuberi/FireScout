@@ -26,7 +26,7 @@ def test_pinned_and_possible_listed():
     th, dp = person_frame()
     for k in range(4):
         b.step(obs(t=k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp))
-    for k in range(20):
+    for k in range(45):
         b.step(obs(t=0.25 + k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp, breath=0.9))
     text = methane(b)
     assert 'N: 1 confirmed' in text and 'breathing' in text

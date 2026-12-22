@@ -15,17 +15,20 @@ import mujoco
 import numpy as np
 
 import brain as B
+import detector
 import drive
 import rig as RIG
 import scene
 import sensors
+import world as WORLD
 
 CREW_DELAY_S = 150.0   # assumption: BA don + entry-control briefing before a crew enters (stated in results)
 CRAWL_MPS = 0.3        # assumption: crawling wall-following search speed in zero visibility
 CREW_RES = 0.25         # m, grid the crew baseline walks on
 REACH_M = 1.5          # assumption: arm + tool sweep reach from the wall line
 FOUND_M = 1.2          # a pin within this distance of a casualty centre counts as correct
-DT = 0.05
+NET = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'detector_net.json')
+DT = 0.1                 # s: same 10 Hz tick as the live console (a Lepton 3.5 gives about 9 frames/s)
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -90,6 +93,14 @@ def baseline_time(L: scene.Layout, crew_delay_s: float = CREW_DELAY_S, speed_mps
 TUNABLE = ('VERIFY_CONF', 'REJECT_CONF', 'PIN_CONF', 'BREATH_SAMPLES', 'BREATH_RANGE', 'VERIFY_TIMEOUT', 'SPEED')
 
 
+def moving_score(b, people, log) -> None:
+    """Record who each new pin points at, using where people are NOW (they may walk out later)."""
+    for tr in b.tracker.tracks:
+        if tr.state == 'pinned' and tr.id not in log:
+            near = [k for k, c in enumerate(people) if math.dist(tr.xy, c) <= FOUND_M]
+            log[tr.id] = near[0] if near else None
+
+
 def outcome(b, c) -> str:
     """Why this casualty (brain frame) was or was not found, from the brain's final state. Scoring only."""
     near = [tr for tr in b.tracker.tracks if tr.kind == 'warm' and math.dist(tr.xy, c) <= FOUND_M]
@@ -105,16 +116,17 @@ def outcome(b, c) -> str:
 
 def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, weights: list | None = None,
                 dataset: bool = False, model: str = 'off', preset: str = 'care_home',
-                n_casualties: int | None = None, honest: bool = True, slam: bool = True) -> dict:
+                n_casualties: int | None = None, honest: bool = True, slam: bool = True,
+                net: bool = True) -> dict:
     """One unseen floor. `honest` = drifting odometry, fixed arena, no true pose/size (rig.py); False = hackathon leaks. `params` overrides agent thresholds (tuning sweeps), `weights` sets the person detector,
-    `dataset` also returns every warm track's features + ground-truth label (training data for the detector)."""
+    `dataset` also returns warm-track features + ground-truth labels once a second (training data for detector.py)."""
     old = {k: getattr(B, k) for k in (params or {})}
     for k, v in (params or {}).items():
         if k not in TUNABLE:
             raise ValueError(f'not tunable: {k}')
         setattr(B, k, type(getattr(B, k))(v))
     try:
-        return _episode(seed, t_max, weights, dataset, model, preset, n_casualties, honest, slam)
+        return _episode(seed, t_max, weights, dataset, model, preset, n_casualties, honest, slam, net)
     finally:
         for k, v in old.items():
             setattr(B, k, v)
@@ -122,7 +134,7 @@ def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, wei
 
 def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model: str = 'off',
              preset: str = 'care_home', n_casualties: int | None = None, honest: bool = True,
-             slam: bool = True) -> dict:
+             slam: bool = True, net: bool = True) -> dict:
     L = scene.generate_layout(seed, preset, n_casualties)
     m, d = scene.load(L)
     s = sensors.Sensors(m, d, L, seed=seed, render_rgb=False)
@@ -132,6 +144,8 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
          else B.Brain(L.width, L.height, L.start, feedback_path=os.devnull))
     if honest and slam:
         b.slam = B.ScanMatcher()
+    if net and os.path.exists(NET):
+        b.cal.use_net(NET)
     if weights is not None:
         b.cal.w = np.array(weights, float)
     if model != 'off':   # text-only summary (no camera frame) in this headless eval
@@ -139,9 +153,11 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         b.model = model_client.make_client(model, b.sem_cfg)
         while getattr(b.model, '_loading', False):
             time.sleep(0.5)
-    cas = [t.xy for t in L.things if t.kind == 'casualty']
-    if honest:   # score in the brain's own frame: odometry drift then shows up as pin error, as it would for real
-        cas = [rig.to_brain(c) for c in cas]
+    world = WORLD.World(m, d, L, s)
+    idx = [i for i, t in enumerate(L.things) if t.kind == 'casualty']
+    frame = rig.to_brain if honest else (lambda c: c)   # score in the brain's own frame: drift shows up as pin error
+    cas = [frame(L.things[i].xy) for i in idx]
+    moved, log, rows = [False] * len(cas), {}, []
     cmd = B.Command(0, 0, 0)
     steps = int(round(DT / m.opt.timestep))
     err, hottest = [], 0.0
@@ -153,16 +169,34 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         lat.append(b.timings['total'])
         hottest = max(hottest, o.self_temp_c)
         rxy = s._robot_xy()
+        world.grow()
+        world.spread()
+        world.animate(d.time)
+        says, b.say_out = b.say_out, []
+        for sy in says:
+            if honest:   # the instruction was given in the brain's frame; people live in the world
+                back = lambda p: (p[0] + L.start[0] - RIG.ANCHOR[0], p[1] + L.start[1] - RIG.ANCHOR[1])
+                sy = {**sy, 'xy': back(sy['xy']), 'route': sy['route'] and [back(p) for p in sy['route']]}
+            world.speak(sy, rxy)
+        now = [frame(s._thing_xy(i)) for i in idx]
+        moved = [m0 or math.dist(a, c) > 0.5 for m0, a, c in zip(moved, now, cas)]
+        moving_score(b, now, log)
+        if dataset and b._ticks % 10 == 0:     # training rows: the robot's own features + a true label
+            for tr in b.tracker.tracks:
+                near = min((math.dist(tr.xy, c) for c in now), default=99.0)
+                if tr.kind == 'warm' and len(tr.hits) >= 3 and tr.seen_t == b.t and not 0.9 < near < 1.6:
+                    rows.append({'id': tr.id, 'f': detector.features(tr, b.fires).round(4).tolist(), 'y': int(near <= 0.9),
+                                 'old': round(b.cal.conf(tr), 4)})
         if rig is not None:
             err.append(rig.pose_error())
         dist_m, last = dist_m + math.dist(rxy, last), rxy
         if any(math.dist(rxy, f) < 0.8 for f, _ in s._fires()):
             breaches += 1
-        if t_first is None and any(tr.state == 'pinned' and any(math.dist(tr.xy, c) <= FOUND_M for c in cas)
+        if t_first is None and any(tr.state == 'pinned' and any(math.dist(tr.xy, c) <= FOUND_M for c in now)
                                    for tr in b.tracker.tracks):
             t_first = round(d.time, 1)
         for k, c in enumerate(cas):
-            if t_found[k] is None and any(tr.state == 'pinned' and math.dist(tr.xy, c) <= FOUND_M for tr in b.tracker.tracks):
+            if t_found[k] is None and any(tr.state == 'pinned' and math.dist(tr.xy, now[k]) <= FOUND_M for tr in b.tracker.tracks):
                 t_found[k] = round(d.time, 1)
         drv.set(*(rig.command(cmd) if honest else drive.to_body(cmd, s._yaw())))
         for _ in range(steps):
@@ -171,14 +205,17 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
             time.sleep(max(0.0, DT - (time.perf_counter() - tick0)))
         tick0 = time.perf_counter()
     pins = [tr for tr in b.tracker.tracks if tr.state == 'pinned']
-    found = sum(any(math.dist(tr.xy, c) <= FOUND_M for tr in pins) for c in cas)
-    false_pins = sum(not any(math.dist(tr.xy, c) <= FOUND_M for c in cas) for tr in pins)
+    # someone who stayed put must still be pinned correctly at the end; someone who walked out counts if pinned on the way
+    hit = [t_found[k] is not None if moved[k] else any(math.dist(tr.xy, c) <= FOUND_M for tr in pins) for k, c in enumerate(cas)]
+    found = sum(hit)
+    false_pins = sum(log.get(tr.id) is None and not any(math.dist(tr.xy, c) <= FOUND_M for c in cas) for tr in pins)
     possible = sum(tr.kind == 'warm' and tr.state in ('verify', 'candidate') and tr.conf >= 0.4
                    for tr in b.tracker.tracks)
     return dict(seed=seed, preset=preset, honest=honest, pose_err_m=None if rig is None else round(err[-1], 2),
                 pose_err_mean_m=round(float(np.mean(err)), 3) if err else None, pose_err_max_m=round(max(err), 2) if err else None,
                 t_first_casualty=t_first, found=found, total_casualties=len(cas),
-                t_found=t_found, outcomes=[outcome(b, c) for c in cas], dist_m=round(dist_m, 1), end_mode=b.mode, max_self_c=round(hottest, 1),
+                t_found=t_found, outcomes=['found' if h else outcome(b, c) for h, c in zip(hit, cas)], evacuated=world.evacuated,
+                fires=sum(T >= sensors.FIRE_MIN_C for T in s.temp_by_thing.values()), dist_m=round(dist_m, 1), end_mode=b.mode, max_self_c=round(hottest, 1),
                 false_pins=false_pins, possible=possible, heat_breaches=breaches,
                 scanned_pct=round(100.0 * (b.grid.scanned & (b.grid.occ == 0)).sum() / max(1, (b.grid.occ == 0).sum()), 1),
                 loop_ms_p50=round(float(np.percentile(lat, 50)), 1), loop_ms_p95=round(float(np.percentile(lat, 95)), 1),
@@ -187,9 +224,7 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
                 guard_stops=b.guard_stops,
                 model_calls=getattr(b.model, 'calls', 0), model_goals=sum(c.rule.endswith('-goal') for c in b.cards if c.kind == 'MODEL'),
                 fallbacks=b.fallbacks,
-                rows=[{'f': B.Calibrator.features(tr).round(4).tolist(),
-                       'y': int(any(math.dist(tr.xy, c) <= FOUND_M for c in cas))}
-                      for tr in b.tracker.tracks if tr.kind == 'warm' and len(tr.hits) >= 3] if dataset else None)
+                rows=rows if dataset else None)
 
 
 def summarize(rows: list[dict]) -> str:

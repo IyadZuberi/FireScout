@@ -11,6 +11,7 @@ import math
 import cv2
 import numpy as np
 
+import detector
 import semantic_policy as SP
 
 RES = 0.125               # m: a 1 m doorway keeps 3-4 free cells after the robot radius is taken off
@@ -91,7 +92,7 @@ def integrate_ranges(grid: Grid, pose, ranges, max_range: float = 6.0) -> None:
             grid.evidence(cells[-1], 0.9)
 
 
-FIRE_KEEP_OUT, FIRE_AVOID = 0.9, 2.0   # m from a fire seat: never planned through / increasingly expensive
+FIRE_KEEP_OUT, FIRE_AVOID = 1.1, 2.4   # m from a fire seat: never planned through / increasingly expensive
 
 
 def cost_map(grid: Grid, no_go_c: float = NO_GO_C, fires=(), escape_from=None) -> np.ndarray:
@@ -212,6 +213,7 @@ VIEW_RANGE = 4.0
 FIRE_C = 150.0
 WARM_MASK_C = 28.0
 CAS_LO, CAS_HI = 30.0, 42.0
+CAM_H, CAM_FWD = 0.33, 0.15  # thermal camera mount on the robot
 
 
 @dataclass
@@ -222,10 +224,30 @@ class Blob:
     width_m: float
     height_m: float
     box: tuple[int, int, int, int] = (0, 0, 0, 0)  # u, v, w, h in image px (for overlay)
+    spread: float = 1.0      # C, temperature spread inside the blob
+    contrast: float = 10.0   # C above its surroundings
+    bottom_z: float = 0.0    # m, height of its lower edge above the floor
+    range_m: float = 2.0
+    fill: float = 0.8        # share of its bounding box that is warm
+    depth_ok: float = 1.0    # share of pixels with a real depth return
 
 
-def detect_blobs(thermal, depth, pose, hfov_deg: float = HFOV_DEG) -> list[Blob]:
-    """Connected warm regions (>28 C) -> world-frame blobs; fire if peak > FIRE_C."""
+def fuse_depth(depth, ranges, hfov_deg: float = HFOV_DEG) -> np.ndarray:
+    """Depth image with smoke-blinded pixels (nan) filled from the radar ring, which sees through smoke."""
+    bad = ~np.isfinite(depth)
+    if not bad.any():
+        return depth
+    H, W = depth.shape
+    fx = (W / 2) / math.tan(math.radians(hfov_deg) / 2)
+    th = np.arctan((W / 2 - 0.5 - np.arange(W)) / fx)
+    n = len(ranges)
+    r = np.asarray(ranges)[np.round(th * n / (2 * math.pi)).astype(int) % n]
+    return np.where(bad, np.maximum(0.1, r * np.cos(th) - CAM_FWD), depth).astype(np.float32)
+
+
+def detect_blobs(thermal, depth, pose, hfov_deg: float = HFOV_DEG, valid=None, pitch: float = 0.0) -> list[Blob]:
+    """Connected warm regions (>28 C) -> world-frame blobs; fire if peak > FIRE_C. `valid` marks real depth pixels;
+    a blob seen only through smoke is ranged from where its lower edge meets the floor, else from the radar."""
     H, W = thermal.shape
     fx = (W / 2) / math.tan(math.radians(hfov_deg) / 2)
     cx = (W - 1) / 2
@@ -244,9 +266,11 @@ def detect_blobs(thermal, depth, pose, hfov_deg: float = HFOV_DEG) -> list[Blob]
         temps = thermal[mask]
         peak = float(temps.max())
         kind = 'fire' if peak > FIRE_C else 'warm'
+        contrast = 0.0
         if kind == 'warm':  # a body is a compact warm object, not a smooth heat gradient on a wall
             ring = (cv2.dilate(mask.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0) & ~mask
-            if ring.any() and float(np.median(temps)) - float(np.median(thermal[ring])) < 4.0:
+            contrast = float(np.median(temps)) - float(np.median(thermal[ring])) if ring.any() else 10.0
+            if contrast < 4.0:
                 continue
         if kind == 'fire':
             # range only from the hot core (blur halo spills onto nearer door frames); flames are translucent,
@@ -261,6 +285,10 @@ def detect_blobs(thermal, depth, pose, hfov_deg: float = HFOV_DEG) -> list[Blob]
                 continue
         else:
             r = float(np.median(dvals))
+            if valid is not None and valid[mask].mean() < 0.3:
+                drop = (v + h - H / 2) / fx - pitch
+                if drop > CAM_H / 5.5:
+                    r = min(r + 0.3, CAM_H / drop)
         left = r * (cx - cent[k][0]) / fx              # depth is along the camera axis, not along the ray
         ahead = r + CAM_FWD
         hm, wm = r * h / fx, r * w / fx
@@ -268,7 +296,9 @@ def detect_blobs(thermal, depth, pose, hfov_deg: float = HFOV_DEG) -> list[Blob]
             continue  # wall-sized warm patch: neither a collapsed nor an upright person
         out.append(Blob(kind, (x + ahead * math.cos(yaw) - left * math.sin(yaw), y + ahead * math.sin(yaw) + left * math.cos(yaw)),
                         peak if kind == 'fire' else float(np.median(temps)),
-                        r * w / fx, r * h / fx, (u, v, w, h)))
+                        r * w / fx, r * h / fx, (u, v, w, h), float(np.std(temps)), contrast,
+                        CAM_H + r * ((H / 2 - v - h) / fx + pitch), r, area / (w * h),
+                        1.0 if valid is None else float(valid[mask].mean())))
     return out
 
 
@@ -290,14 +320,22 @@ class Track:
     responsive: bool = False   # heard calling (mic bearing matched this track)
     verify_tries: int = 0
     seen_t: float = -99.0       # last time the thermal camera actually saw it
+    # smoothed measurements for the learned detector (detector.py)
+    temp_now: float = 35.0
+    slope: float = 0.0          # C per second
+    spread: float = 1.0
+    contrast: float = 10.0
+    width_now: float = 1.0
+    height_now: float = 0.4
+    bottom_z: float = 0.0
+    range_m: float = 2.0
+    fill: float = 0.8
+    depth_ok: float = 1.0
     instruct: str | None = None   # 'EVACUATE' | 'SHELTER' | 'NO_RESPONSE' once the robot has spoken to this person
     instruct_t: float = 0.0
     instruct_xy: tuple | None = None
     verify_from: tuple | None = None  # where the last breath check was taken from
     priority: str = ''
-
-
-CAM_H, CAM_FWD = 0.33, 0.15  # thermal camera mount on the robot
 
 
 def project_pixels(depth, pose, step: int = 2, hfov_deg: float = HFOV_DEG, pitch: float = 0.0):
@@ -364,6 +402,14 @@ class Tracker:
                 if best.state != 'pinned':   # a confirmed person stays where two sensors confirmed them
                     best.xy = (0.7 * best.xy[0] + 0.3 * b.xy[0], 0.7 * best.xy[1] + 0.3 * b.xy[1])
                 best.width_m, best.height_m = max(best.width_m, b.width_m), max(best.height_m, b.height_m)
+            a = 1.0 if best.seen_t < 0 else 0.2
+            dt = t - best.seen_t
+            if a < 1.0 and 0 < dt < 1.0:
+                best.slope += 0.05 * ((b.temp_c - best.temp_now) * a / dt - best.slope)
+            for name, v in (('temp_now', b.temp_c), ('spread', b.spread), ('contrast', b.contrast), ('width_now', b.width_m),
+                            ('height_now', b.height_m), ('bottom_z', b.bottom_z), ('range_m', b.range_m), ('fill', b.fill),
+                            ('depth_ok', b.depth_ok)):
+                setattr(best, name, getattr(best, name) + a * (v - getattr(best, name)))
             best.temps.append(b.temp_c)
             best.hits.append(True)
             best.seen_t = t
@@ -396,6 +442,9 @@ class Calibrator:
         self.w = np.array([-4.0, 1.5, 1.5, 1.0, 2.0, 3.0])   # hand-set prior, replaced by trained weights if present
         self.path, self.lr, self.weights_path = path, lr, weights_path
         self.source = 'hand-set prior'
+        self.net: detector.Net | None = None
+        self.delta = np.zeros(6)        # what IC feedback taught on top of the net
+        self.fires: list = []           # the robot's own fire map, shared by the brain
         if weights_path:
             try:
                 with open(weights_path, encoding='utf-8') as fh:
@@ -418,15 +467,32 @@ class Calibrator:
             tr.breath if tr.breath is not None else 0.5,
         ])
 
+    def use_net(self, path: str) -> None:
+        self.net = detector.Net(path)
+        self.source = self.net.source
+
+    def _z(self, tr: Track) -> float:
+        f = self.features(tr)
+        if self.net is None:
+            return float(self.w @ f)
+        z = self.net.logit(detector.features(tr, self.fires)) + float(self.delta @ f)
+        if tr.breath is not None:       # trust the breathing average as its samples build up
+            z += detector.BREATH_GAIN * (tr.breath - detector.BREATH_MID) * min(1.0, tr.breath_n / BREATH_SAMPLES)
+        return z
+
     def conf(self, tr: Track) -> float:
-        return _sigmoid(float(self.w @ self.features(tr)))
+        return _sigmoid(self._z(tr))
 
     def update(self, tr: Track, label: bool) -> None:
         f = self.features(tr)
-        self.w += self.lr * ((1.0 if label else 0.0) - _sigmoid(float(self.w @ f))) * f
+        step = self.lr * ((1.0 if label else 0.0) - self.conf(tr)) * f
+        if self.net is None:
+            self.w += step
+        else:
+            self.delta += step
         with open(self.path, 'a', encoding='utf-8') as fh:
             fh.write(json.dumps({'features': f.round(4).tolist(), 'label': bool(label), 'track': tr.id}) + '\n')
-        if self.weights_path:  # keep what the IC taught for the next mission
+        if self.weights_path and self.net is None:  # keep what the IC taught for the next mission
             self.source = 'trained + IC feedback'
             with open(self.weights_path, 'w', encoding='utf-8') as fh:
                 json.dump({'w': self.w.round(6).tolist(), 'source': self.source}, fh)
@@ -440,7 +506,8 @@ VERIFY_CONF = 0.4
 REJECT_CONF = 0.2
 BREATH_OK = 0.5
 BREATH_RANGE = 2.5
-BREATH_SAMPLES = 20  # ~1 s of radar micro-motion before deciding
+BREATH_SAMPLES = 40  # 4 s at 10 Hz: about one slow breath of radar micro-motion before deciding
+AIR_LIMIT_C = 120.0  # air at the hull: leave at once, before the electronics heat up
 VERIFY_TIMEOUT = 12.0     # s on top of the time needed to drive there
 POSSIBLE_RETRY_S = 30.0   # floor searched: go back to people whose breathing was not confirmed the first time
 VERIFY_DETOUR = 5.0       # m of driving accepted to check someone while there is still floor to search
@@ -622,6 +689,8 @@ class Brain:
         self.last_comms_cell = self.start_cell
         self.timings: dict[str, float] = {}
         self.fires: list[tuple[float, float, float]] = []
+        self.cal.fires = self.fires
+        self._scans: deque = deque(maxlen=3)
         self.t = 0.0
         self._comms = True
         self._ticks = 0
@@ -789,7 +858,7 @@ class Brain:
     def step(self, obs) -> Command:
         t0 = time.perf_counter()
         if self.slam is not None:
-            if self._ticks % 4 == 3:
+            if self._ticks % 2 == 1:
                 self.slam.update(self.grid, obs)
             obs = replace(obs, pose=compose(self.slam.corr, obs.pose))
         self.t = obs.t
@@ -810,7 +879,8 @@ class Brain:
                       'comms-loss-continue')
 
         # ---- map
-        integrate_ranges(g, obs.pose, obs.ranges)
+        ranges = self._steady_ranges(obs)
+        integrate_ranges(g, obs.pose, ranges)
         under = (self._cx - x) ** 2 + (self._cy - y) ** 2 <= 0.2 ** 2
         g.lo[under], g.occ[under], g.occ[here] = -3.0, 0, 0
         self._xy = (x, y)
@@ -818,7 +888,9 @@ class Brain:
         if abs(known - self._mv_known) >= 25:   # materially new map: stale model goals can be told apart
             self.map_version += 1
             self._mv_known = known
-        blobs = detect_blobs(obs.thermal, obs.depth, obs.pose)
+        valid = np.isfinite(obs.depth)
+        fused = fuse_depth(obs.depth, ranges)     # line of sight for the thermal camera, smoke or not
+        blobs = detect_blobs(obs.thermal, fused, obs.pose, valid=valid, pitch=obs.pitch)
         self.last_blobs = blobs
         for b in blobs:
             if b.kind == 'fire':
@@ -826,6 +898,7 @@ class Brain:
         near = (self._cx - x) ** 2 + (self._cy - y) ** 2 <= 0.5 ** 2
         g.gas[near] = np.maximum(g.gas[near], obs.gas_ppm)
         g.o2[near] = np.minimum(g.o2[near], obs.o2_pct)
+        g.heat[near] = np.maximum(g.heat[near], obs.air_c)
         # measured heatmap + occlusion-aware coverage from the thermal pixels themselves
         px, py, pz, (pv, pu), pd = project_pixels(obs.depth, obs.pose, pitch=obs.pitch)
         inside = (px >= 0) & (py >= 0) & (px < g.width) & (py < g.height)
@@ -833,9 +906,9 @@ class Brain:
         temps = obs.thermal[pv[inside], pu[inside]]
         low = pz[inside] < 1.6
         np.maximum.at(g.heat, (ci[low], cj[low]), temps[low].astype(np.float32))
-        view = lambda z, rng, tol: sees_down_to(self._cx, self._cy, z, obs.depth, obs.pose, obs.pitch, rng, tol)
-        g.scanned |= view(0.15, VIEW_RANGE, 0.25)             # a body lying there would have been in plain view
-        g.evidence(view(0.02, 3.0, 0.15), -0.4)               # floor seen = free
+        view = lambda z, rng, tol, dep: sees_down_to(self._cx, self._cy, z, dep, obs.pose, obs.pitch, rng, tol)
+        g.scanned |= view(0.15, VIEW_RANGE, 0.25, fused)             # a body lying there would have been in plain view
+        g.evidence(view(0.02, 3.0, 0.15, np.where(valid, obs.depth, 0.0)), -0.4)               # floor seen = free
         block = (pz[inside] > 0.10) & (pz[inside] < 0.5) & (pd[inside] < 3.0)
         if block.any():
             cells = np.unique(np.stack([ci[block], cj[block]]), axis=1)
@@ -850,7 +923,7 @@ class Brain:
         # ---- perception -> tracks
         self._model_tick()
         self.tracker.update([b for b in blobs if b.kind == 'warm'], obs.t, obs.pose,
-                            lambda xy: bool(sees_down_to(xy[0], xy[1], 0.2, obs.depth, obs.pose, obs.pitch, tol=0.5)))
+                            lambda xy: bool(sees_down_to(xy[0], xy[1], 0.2, fused, obs.pose, obs.pitch, tol=0.5)))
         self._hear(obs)
         vt = self.track(self.verify_id) if self.verify_id else None
         if vt is None:
@@ -920,7 +993,7 @@ class Brain:
         cost = cost_map(g, fires=self.fires, escape_from=(x, y) if self.mode == 'RETREAT' else None)
         free_escape(cost, g, here)
         blocked = any(not np.isfinite(cost[c]) for c in self.path)
-        if self._dist is None or blocked or self._ticks % 5 == 1:  # 4 Hz global plan, instant on block
+        if self._dist is None or blocked or self._ticks % 3 == 1:  # ~3 Hz global plan at 10 Hz, instant on block
             self._dist, self._parent = dijkstra(cost, here)
         dist, parent = self._dist, self._parent
         cmd = self._guard(self._plan(obs, cost, dist, parent, here), obs)
@@ -934,6 +1007,16 @@ class Brain:
         if self.slam is not None:
             cmd.corr = self.slam.corr
         return cmd
+
+    def _steady_ranges(self, obs, add: bool = True) -> np.ndarray:
+        """Median of the last three radar sweeps, turned to the current heading (rejects lost and false echoes)."""
+        n = len(obs.ranges)
+        if add:
+            self._scans.append((obs.pose[2], np.asarray(obs.ranges)))
+        rows = [np.roll(r, int(round((a - obs.pose[2]) * n / (2 * math.pi)))) for a, r in self._scans]
+        if len(rows) < 3:
+            return np.min(rows, axis=0) if len(rows) == 2 else rows[-1]
+        return np.median(rows, axis=0)
 
     def tracker_xy(self, cell):
         return self.grid.to_world(*cell)
@@ -1025,14 +1108,15 @@ class Brain:
         g = self.grid
         x, y, yaw = obs.pose
         heat_here = float(g.heat[here])
-        hot_here = max(heat_here, float(cv2.GaussianBlur(g.heat, (0, 0), 0.5 / RES)[here])) > NO_GO_C
+        hot_here = max(heat_here, float(cv2.GaussianBlur(g.heat, (0, 0), 0.5 / RES)[here])) > NO_GO_C \
+            or obs.air_c > AIR_LIMIT_C
 
         # 1. self-protection (safety gate, fixed rules)
         if obs.self_temp_c >= SELF_TEMP_LIMIT or hot_here or obs.battery < 0.15:
             if self.mode != 'RETREAT':
                 rule = 'low-battery' if obs.battery < 0.15 else 'heat-limit'
                 self.emit('RETREAT', 'self-temp' if obs.self_temp_c >= SELF_TEMP_LIMIT else 'thermal',
-                          f'self {obs.self_temp_c:.0f}°C cell {heat_here:.0f}°C battery {obs.battery:.0%}',
+                          f'self {obs.self_temp_c:.0f}°C air {obs.air_c:.0f}°C cell {heat_here:.0f}°C battery {obs.battery:.0%}',
                           'retreating to coolest known area', rule)
                 self.mode = 'RETREAT'
                 self.verify_id = None
@@ -1159,7 +1243,7 @@ class Brain:
                 self.mode = 'EXPLORE'
                 return self._drive_to(target, obs, cost, dist, parent)
         self._no_target += 1
-        if self._no_target < 20 and self.mode != 'HOLD':  # 1 s grace: frontiers flicker with sensor noise
+        if self._no_target < 10 and self.mode != 'HOLD':  # 1 s grace: frontiers flicker with sensor noise
             return Command(0.0, 0.0, 0.6)  # turn in place to look around
         if not obs.comms and here != self.last_comms_cell and dist is not None \
                 and np.isfinite(dist[self.last_comms_cell]):
@@ -1357,11 +1441,12 @@ class Brain:
         g = self.grid
         dx, dy = self._cx - x, self._cy - y
         r = np.hypot(dx, dy)
-        if self._look_yaw is None and self._ticks % 5 == 1:
+        if self._look_yaw is None and self._ticks % 3 == 1:
             todo = (r > 0.5) & (r < 3.5) & ~g.scanned & ~g.tried & (g.occ == 0)
             rel = _wrap(np.arctan2(dy[todo], dx[todo]) - yaw)
             ray = np.round(rel / math.radians(10)).astype(int) % 36
-            rng = np.minimum(obs.ranges, np.minimum(np.roll(obs.ranges, 1), np.roll(obs.ranges, -1)))
+            rg = self._steady_ranges(obs, add=False)
+            rng = np.minimum(rg, np.minimum(np.roll(rg, 1), np.roll(rg, -1)))
             rel = rel[r[todo] < rng[ray]]
             best = 0.0
             for h in np.radians(np.arange(-180, 180, 20)):

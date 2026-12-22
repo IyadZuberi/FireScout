@@ -143,3 +143,23 @@ def test_radio_range_shorter_behind_a_wall():
     s = Sensors(m, d, L, seed=0)
     set_robot_pose(m, d, 8.5, 2.0, 0.0)  # inside 9 m of the start in the open, behind a wall here
     assert s.observe().comms is False
+
+
+def test_smoke_blinds_depth_but_not_thermal():
+    L, m, d, s = setup()
+    face(m, d, (6.0, 4.0), 3.0, math.pi)
+    before = np.isfinite(s.observe().depth).mean()
+    s.smoke_fill = 1.0
+    o = s.observe()
+    assert np.isfinite(o.depth).mean() < 0.7 * before and o.thermal.max() > 150
+
+
+def test_fires_grow_and_people_walk_out_when_told():
+    import world
+    L, m, d, s = setup()
+    w = world.World(m, d, L, s)
+    t0 = s.temp_by_thing[0]
+    d.time = 90.0
+    w.grow()
+    w.animate(d.time)
+    assert s.temp_by_thing[0] > t0 + 100 and 0.3 < s.smoke_fill < 0.45
