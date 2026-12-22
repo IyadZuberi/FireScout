@@ -1,5 +1,6 @@
 import mujoco
 
+from drive import Drive
 from scene import generate_layout, load
 
 
@@ -34,9 +35,10 @@ def test_mjcf_loads_and_steps():
 def test_robot_moves_with_ctrl():
     m, d = load(generate_layout(1))
     x0 = d.qpos[0]
-    d.ctrl[0] = 0.5
-    for _ in range(200):
-        mujoco.mj_step(m, d)
+    drv = Drive(m, d)
+    drv.set(0.5, 0.0)
+    for _ in range(300):
+        drv.step()
     assert d.qpos[0] > x0 + 0.3
 
 

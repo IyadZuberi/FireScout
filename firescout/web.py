@@ -25,6 +25,7 @@ import mujoco
 import numpy as np
 
 import brain as B
+import drive
 import eval as E
 import report
 import run as R
@@ -48,6 +49,7 @@ class Sim:
         self.cfg = dict(preset=preset, casualties=casualties, fires=fires, seed=seed)
         L = self.L = scene.generate_layout(seed, preset, casualties, fires)
         self.m, self.d = scene.load(L)
+        self.drive = drive.Drive(self.m, self.d)
         self.w = R.BrainWorker(self.m, self.d, L, seed, use_rerun=False)
         self.w.start()
         self.world = R.World(self.m, self.d, L, self.w.s)
@@ -76,12 +78,12 @@ class Sim:
         d, w = self.d, self.w
         if d.time >= self.next_brain and w.ready.is_set():
             if w.obs is not None:
-                d.ctrl[:] = [w.cmd.vx, w.cmd.vy, w.cmd.wz]
+                self.drive.set(*drive.to_body(w.cmd, w.s._yaw()))
             w.kick()
             self.next_brain = d.time + R.BRAIN_DT
         target = self.sim0 + (time.perf_counter() - self.wall0)
         while d.time < target and d.time < self.next_brain + R.BRAIN_DT:
-            mujoco.mj_step(self.m, d)
+            self.drive.step()
         if d.time < target - 0.5:
             self.wall0, self.sim0 = time.perf_counter(), d.time
         self.world.grow()

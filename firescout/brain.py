@@ -437,27 +437,37 @@ class Command:
 
 
 def dijkstra(cost: np.ndarray, start):
-    """Distances + parents from start over the cost map (8-connected)."""
+    """Distances + parents from start over the cost map (8-connected). Plain lists on a padded grid: numpy scalar
+    indexing in this loop was the largest cost of the whole brain."""
     rows, cols = cost.shape
-    dist = np.full(cost.shape, np.inf)
-    parent = {}
-    dist[start] = 0.0
-    pq = [(0.0, start)]
+    w = cols + 2
+    inf = math.inf
+    pad = np.full((rows + 2, w), np.inf)
+    pad[1:-1, 1:-1] = cost
+    c = pad.ravel().tolist()
+    dist = [inf] * len(c)
+    par = {}
+    s0 = (start[0] + 1) * w + start[1] + 1
+    dist[s0] = 0.0
+    pq = [(0.0, s0)]
+    nb = [(di * w + dj, step, di * w if di and dj else 0, dj if di and dj else 0) for di, dj, step in _NB]
+    pop, push = heapq.heappop, heapq.heappush
     while pq:
-        dc, cur = heapq.heappop(pq)
+        dc, cur = pop(pq)
         if dc > dist[cur]:
             continue
-        for di, dj, step in _NB:
-            n = (cur[0] + di, cur[1] + dj)
-            if not (0 <= n[0] < rows and 0 <= n[1] < cols) or not np.isfinite(cost[n]):
+        for off, step, side_i, side_j in nb:
+            n = cur + off
+            cn = c[n]
+            if cn == inf or (side_i and (c[cur + side_i] == inf or c[cur + side_j] == inf)):
                 continue
-            if di and dj and not (np.isfinite(cost[cur[0] + di, cur[1]]) and np.isfinite(cost[cur[0], cur[1] + dj])):
-                continue
-            nd = dc + step * float(cost[n])
+            nd = dc + step * cn
             if nd < dist[n]:
-                dist[n], parent[n] = nd, cur
-                heapq.heappush(pq, (nd, n))
-    return dist, parent
+                dist[n], par[n] = nd, cur
+                push(pq, (nd, n))
+    cell = lambda k: (k // w - 1, k % w - 1)
+    return (np.array(dist).reshape(rows + 2, w)[1:-1, 1:-1].copy(),
+            {cell(n): cell(q) for n, q in par.items()})
 
 
 def unwind(parent, goal):

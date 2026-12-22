@@ -1,9 +1,8 @@
 import math
 
-import mujoco
 import numpy as np
 
-from scene import Layout, Thing, load
+from scene import Layout, Thing, load, set_robot_pose
 from sensors import Sensors
 
 OUTER = [(0, 0, 12, 0), (0, 8, 12, 8), (0, 0, 0, 8), (12, 0, 12, 8)]
@@ -23,8 +22,7 @@ def face(m, d, target, dist, from_angle):
     """Put the robot `dist` m from target at `from_angle`, looking at it."""
     x = target[0] + dist * math.cos(from_angle)
     y = target[1] + dist * math.sin(from_angle)
-    d.qpos[0:3] = [x - 1.0, y - 4.0, math.atan2(target[1] - y, target[0] - x)]  # joints are offsets from start
-    mujoco.mj_forward(m, d)
+    set_robot_pose(m, d, x, y, math.atan2(target[1] - y, target[0] - x))
 
 
 def setup():
@@ -143,6 +141,5 @@ def test_radio_range_shorter_behind_a_wall():
     L = Layout(12, 8, OUT, L.things, (1.0, 4.0), 0)
     m, d = load(L)
     s = Sensors(m, d, L, seed=0)
-    d.qpos[0:3] = [8.5 - 1.0, -2.0, 0.0]  # 8.5 m from start: inside 9 m in the open, behind a wall here
-    mujoco.mj_forward(m, d)
+    set_robot_pose(m, d, 8.5, 2.0, 0.0)  # inside 9 m of the start in the open, behind a wall here
     assert s.observe().comms is False

@@ -4,16 +4,19 @@ floor-clustered bootstrap (casualties on one floor share a coverage outcome, so 
   python harness.py run rules tune --limit 20 --workers 2     # resumable: finished seeds are skipped
   python harness.py report rules tune
   python harness.py compare rules other test_in_distribution
-Outputs: runs/<variant>__<split>.jsonl (gitignored). Every reported number must come from these files.
+Outputs: runs/<variant>__<split>__<code hash>.jsonl (gitignored); FS_CODE=<hash> reads older results. Every reported number must come from these files.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
 from multiprocessing import Pool
+
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')   # one thread per worker process: parallelism is over floors
 
 import numpy as np
 
@@ -40,9 +43,21 @@ def floors(split: str) -> list[tuple[int, str]]:
     return [(seed, pre[seed % len(pre)]) for seed in range(lo, hi + 1)]
 
 
+CODE = ('scene.py', 'drive.py', 'sensors.py', 'rig.py', 'brain.py', 'eval.py', 'splits.json')
+
+
+def code_version() -> str:
+    """Hash of everything that can change a result. Rows from different code never share a file."""
+    h = hashlib.sha256()
+    for f in CODE:
+        with open(os.path.join(HERE, f), 'rb') as fh:
+            h.update(fh.read().replace(b'\r\n', b'\n'))
+    return h.hexdigest()[:8]
+
+
 def path(variant: str, split: str) -> str:
     os.makedirs(RUNS, exist_ok=True)
-    return os.path.join(RUNS, f'{variant}__{split}.jsonl')
+    return os.path.join(RUNS, f'{variant}__{split}__{os.environ.get("FS_CODE") or code_version()}.jsonl')
 
 
 def read(variant: str, split: str) -> list[dict]:
@@ -60,7 +75,9 @@ def read(variant: str, split: str) -> list[dict]:
 
 def _one(args):
     variant, seed, preset, n_cas = args
+    import cv2
     import eval as E
+    cv2.setNumThreads(1)
     kw = dict(VARIANTS[variant])
     r = E.run_episode(seed, T_MAX, preset=preset, n_casualties=n_cas, **kw)
     r.pop('rows', None)
@@ -79,7 +96,7 @@ def run(variant: str, split: str, workers: int = 2, limit: int | None = None) ->
     jobs = [(variant, s, p, sp['n_casualties_eval']) for s, p in todo]
     with Pool(workers) as pool, open(path(variant, split), 'a', encoding='utf-8') as fh:
         for r in pool.imap_unordered(_one, jobs):
-            fh.write(json.dumps(r) + '\n')
+            fh.write(json.dumps(r, default=float) + '\n')
             fh.flush()
             print(f"  seed {r['seed']} {r['preset']}: found {r['found']}/{r['total_casualties']} "
                   f"false {r['false_pins']} scanned {r['scanned_pct']}%", flush=True)

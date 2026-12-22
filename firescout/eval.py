@@ -15,6 +15,7 @@ import mujoco
 import numpy as np
 
 import brain as B
+import drive
 import rig as RIG
 import scene
 import sensors
@@ -88,6 +89,19 @@ def baseline_time(L: scene.Layout, crew_delay_s: float = CREW_DELAY_S, speed_mps
 TUNABLE = ('VERIFY_CONF', 'REJECT_CONF', 'PIN_CONF', 'BREATH_SAMPLES', 'BREATH_RANGE', 'VERIFY_TIMEOUT', 'SPEED')
 
 
+def outcome(b, c) -> str:
+    """Why this casualty (brain frame) was or was not found, from the brain's final state. Scoring only."""
+    near = [tr for tr in b.tracker.tracks if tr.kind == 'warm' and math.dist(tr.xy, c) <= FOUND_M]
+    if any(tr.state == 'pinned' for tr in near):
+        return 'found'
+    if near:
+        tr = max(near, key=lambda t: t.conf)
+        w, h = tr.width_m, tr.height_m
+        return (f'tracked:{tr.state} conf={tr.conf:.2f} breath={-1 if tr.breath is None else tr.breath:.2f} '
+                f'n={tr.breath_n} tries={tr.verify_tries} size={w:.1f}x{h:.1f}')
+    return 'scanned, no track' if b.grid.scanned[b.grid.to_cell(*c)] else 'never scanned'
+
+
 def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, weights: list | None = None,
                 dataset: bool = False, model: str = 'off', preset: str = 'care_home',
                 n_casualties: int | None = None, honest: bool = True) -> dict:
@@ -110,7 +124,8 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
     L = scene.generate_layout(seed, preset, n_casualties)
     m, d = scene.load(L)
     s = sensors.Sensors(m, d, L, seed=seed, render_rgb=False)
-    rig = RIG.Rig(s, seed) if honest else None
+    drv = drive.Drive(m, d)
+    rig = RIG.Rig(s, drv, seed) if honest else None
     b = (B.Brain(RIG.ARENA_W, RIG.ARENA_H, RIG.ANCHOR, feedback_path=os.devnull) if honest
          else B.Brain(L.width, L.height, L.start, feedback_path=os.devnull))
     if weights is not None:
@@ -125,21 +140,25 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         cas = [rig.to_brain(c) for c in cas]
     cmd = B.Command(0, 0, 0)
     steps = int(round(DT / m.opt.timestep))
-    lat, breaches, t_first = [], 0, None
+    lat, breaches, t_first, t_found, dist_m, last = [], 0, None, [None] * len(cas), 0.0, s._robot_xy()
     tick0 = time.perf_counter()
     while d.time < t_max:
         o = rig.observe(cmd.want_breath_xy) if honest else s.observe(cmd.want_breath_xy)
         cmd = b.step(o)
         lat.append(b.timings['total'])
         rxy = s._robot_xy()
+        dist_m, last = dist_m + math.dist(rxy, last), rxy
         if any(math.dist(rxy, f) < 0.8 for f, _ in s._fires()):
             breaches += 1
         if t_first is None and any(tr.state == 'pinned' and any(math.dist(tr.xy, c) <= FOUND_M for c in cas)
                                    for tr in b.tracker.tracks):
             t_first = round(d.time, 1)
-        d.ctrl[:] = rig.command(cmd) if honest else [cmd.vx, cmd.vy, cmd.wz]
+        for k, c in enumerate(cas):
+            if t_found[k] is None and any(tr.state == 'pinned' and math.dist(tr.xy, c) <= FOUND_M for tr in b.tracker.tracks):
+                t_found[k] = round(d.time, 1)
+        drv.set(*(rig.command(cmd) if honest else drive.to_body(cmd, s._yaw())))
         for _ in range(steps):
-            mujoco.mj_step(m, d)
+            drv.step()
         if model == 'local':   # real model latency is wall-clock: pace the sim to real time or goals would always be stale
             time.sleep(max(0.0, DT - (time.perf_counter() - tick0)))
         tick0 = time.perf_counter()
@@ -150,8 +169,9 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
                    for tr in b.tracker.tracks)
     return dict(seed=seed, preset=preset, honest=honest, pose_err_m=None if rig is None else round(rig.pose_error(), 2),
                 t_first_casualty=t_first, found=found, total_casualties=len(cas),
+                t_found=t_found, outcomes=[outcome(b, c) for c in cas], dist_m=round(dist_m, 1), end_mode=b.mode,
                 false_pins=false_pins, possible=possible, heat_breaches=breaches,
-                scanned_pct=round(100 * (b.grid.scanned & (b.grid.occ == 0)).sum() / max(1, (b.grid.occ == 0).sum()), 1),
+                scanned_pct=round(100.0 * (b.grid.scanned & (b.grid.occ == 0)).sum() / max(1, (b.grid.occ == 0).sum()), 1),
                 loop_ms_p50=round(float(np.percentile(lat, 50)), 1), loop_ms_p95=round(float(np.percentile(lat, 95)), 1),
                 baseline_t=(lambda bt: None if bt is None else round(bt, 1))(baseline_time(L)),
                 never_clear=not any('clear' in str(c).lower() for c in b.cards),

@@ -1,17 +1,17 @@
 """Honest sensing rig: what the robot actually gets, with no ground truth in the brain's inputs.
 
 Removes three leaks that the hackathon build had:
-  * pose: the brain got the TRUE pose (+2 cm noise). Now it gets dead-reckoned odometry that drifts.
+  * pose: the brain got the TRUE pose (+2 cm noise). Now it gets wheel-encoder + gyro odometry, which drifts.
   * building size: the brain got the true width/height. Now it gets one fixed arena that fits every preset.
   * frame: the brain worked in world coordinates. Now its frame is anchored where it was switched on.
 
 The brain still talks in its own (odometry) frame; this rig converts at the boundary only:
   observe()  true sensors -> Observation with the estimated pose
-  command()  brain-frame velocity -> world-frame actuator command (a heading error makes the robot go the wrong way)
+  command()  brain-frame velocity -> forward speed + turn rate (a heading error makes the robot go the wrong way)
   to_brain() ground-truth point -> brain frame, for SCORING only (the true start offset, so drift shows up as error)
 
-OdomModel numbers are assumptions for a small tracked robot on a hard floor (track slip + MEMS gyro), not
-measurements. They are knobs: change them and re-run, do not tune them to flatter a result.
+Wheel slip is not modelled here: it happens in MuJoCo (drive.py). OdomModel adds calibration and MEMS gyro errors;
+its numbers are assumptions, not measurements. They are knobs: change them and re-run, do not tune them to flatter a result.
 """
 from __future__ import annotations
 
@@ -20,14 +20,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+import drive
+
 ARENA_W, ARENA_H = 22.0, 16.0     # fits the largest preset (18 m wide, 8 m deep) wherever the robot starts in it
 ANCHOR = (2.0, 8.0)               # where the robot is switched on, in the brain frame
 
 
 @dataclass
 class OdomModel:
-    scale_sigma: float = 0.03        # per-episode distance scale error (track slip), 1 sigma
-    noise_frac: float = 0.01         # per-step random error, as a fraction of the step length
+    scale_sigma: float = 0.01        # per-episode wheel-radius calibration error, 1 sigma (slip comes from physics)
     yaw_bias_dps_sigma: float = 0.05 # per-episode gyro bias, deg/s, 1 sigma (about 9 deg after 180 s)
     yaw_noise_deg: float = 0.1       # per-step heading noise, deg
 
@@ -37,16 +38,15 @@ def wrap(a: float) -> float:
 
 
 class Rig:
-    def __init__(self, sensors, seed: int = 0, odom: OdomModel | None = None):
-        self.s = sensors
+    def __init__(self, sensors, drv, seed: int = 0, odom: OdomModel | None = None):
+        self.s, self.drive = sensors, drv
         self.o = odom or OdomModel()
         self.rng = np.random.default_rng(seed + 7919)
         self.start = tuple(sensors.layout.start)
         self.scale = 1.0 + float(self.rng.normal(0, self.o.scale_sigma))
         self.bias = math.radians(float(self.rng.normal(0, self.o.yaw_bias_dps_sigma)))
-        x, y = sensors._robot_xy()
-        self._prev = (x, y, sensors._yaw(), float(sensors.d.time))
-        self.est = [ANCHOR[0], ANCHOR[1], self._prev[2]]   # frame axes start aligned with the world axes
+        self._prev = (drv.travel(), drv.gyro_yaw, float(sensors.d.time))
+        self.est = [ANCHOR[0], ANCHOR[1], sensors._yaw()]   # frame axes start aligned with the world axes
 
     # -- scoring helper (ground truth in, brain frame out) --
     def to_brain(self, xy) -> tuple[float, float]:
@@ -59,21 +59,15 @@ class Rig:
         return math.hypot(self.est[0] - bx, self.est[1] - by)
 
     def _integrate(self) -> None:
-        px, py, pyaw, pt = self._prev
-        x, y = self.s._robot_xy()
-        yaw, t = self.s._yaw(), float(self.s.d.time)
-        dx, dy, dt = x - px, y - py, max(0.0, t - pt)
-        c, s_ = math.cos(pyaw), math.sin(pyaw)
-        bx, by = c * dx + s_ * dy, -s_ * dx + c * dy          # step in the robot's own axes
-        mag = math.hypot(bx, by)
-        bx = bx * self.scale + float(self.rng.normal(0, self.o.noise_frac * mag))
-        by = by * self.scale + float(self.rng.normal(0, self.o.noise_frac * mag))
-        dyaw = wrap(yaw - pyaw) + self.bias * dt + math.radians(float(self.rng.normal(0, self.o.yaw_noise_deg)))
+        travel, gyro, t = self.drive.travel(), self.drive.gyro_yaw, float(self.s.d.time)
+        ptravel, pgyro, pt = self._prev
+        step = (travel - ptravel) * self.scale
+        dyaw = gyro - pgyro + self.bias * (t - pt) + math.radians(float(self.rng.normal(0, self.o.yaw_noise_deg)))
         mid = self.est[2] + dyaw / 2
-        self.est[0] += math.cos(mid) * bx - math.sin(mid) * by
-        self.est[1] += math.sin(mid) * bx + math.cos(mid) * by
+        self.est[0] += math.cos(mid) * step
+        self.est[1] += math.sin(mid) * step
         self.est[2] = wrap(self.est[2] + dyaw)
-        self._prev = (x, y, yaw, t)
+        self._prev = (travel, gyro, t)
 
     def observe(self, want_breath_xy=None):
         """Sensor reading with the estimated pose. `want_breath_xy` is in the BRAIN frame."""
@@ -91,8 +85,6 @@ class Rig:
         obs.pose = (self.est[0], self.est[1], self.est[2])
         return obs
 
-    def command(self, cmd) -> tuple[float, float, float]:
-        """Brain-frame velocity -> actuator command in world axes."""
-        d = wrap(self.s._yaw() - self.est[2])   # heading error: brain's idea of 'east' is rotated by d in the world
-        c, s_ = math.cos(d), math.sin(d)
-        return (c * cmd.vx - s_ * cmd.vy, s_ * cmd.vx + c * cmd.vy, cmd.wz)
+    def command(self, cmd) -> tuple[float, float]:
+        """Brain-frame velocity -> (forward, turn) using only the estimated heading, as on a real robot."""
+        return drive.to_body(cmd, self.est[2])

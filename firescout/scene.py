@@ -15,6 +15,8 @@ from typing import Literal
 import mujoco
 import numpy as np
 
+import drive
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSET_DIR = os.path.join(HERE, 'assets')
 WALL_H = 2.4
@@ -98,6 +100,7 @@ class Layout:
     props: list[Prop] = field(default_factory=list)
     preset: str = 'care_home'
     room_kinds: list[str] = field(default_factory=list)
+    doors: list[tuple[float, float, bool]] = field(default_factory=list)  # x, y, wall runs east-west
 
 
 def _split(rng, x0, x1, n, min_w=2.6):
@@ -171,7 +174,7 @@ def generate_layout(seed: int, preset: str = 'care_home', n_casualties: int | No
     n_bot = n_rooms - n_top
     walls: list[tuple[float, float, float, float]] = [
         (0, 0, W, 0), (0, H, W, H), (0, 0, 0, H), (W, 0, W, H)]
-    rooms, doors = [], []
+    rooms, doors, sills = [], [], []
     for (y0, y1, wall_y, n) in ((c1, H, c1, n_top), (0, c0, c0, n_bot)):
         spans = _split(rng, 0.0, W, n)
         for k, (x0, x1) in enumerate(spans):
@@ -179,8 +182,11 @@ def generate_layout(seed: int, preset: str = 'care_home', n_casualties: int | No
             door = float(rng.uniform(x0 + 0.8, x1 - 0.8))
             doors.append(door)
             walls += _wall_with_gap(x0, x1, wall_y, door, horizontal=True)
+            sills.append((door, wall_y, True))
             if k > 0:  # dividing wall with an inter-room door -> alternative routes
-                walls += _wall_with_gap(y0, y1, x0, float(rng.uniform(y0 + 0.9, y1 - 0.9)), horizontal=False)
+                side = float(rng.uniform(y0 + 0.9, y1 - 0.9))
+                walls += _wall_with_gap(y0, y1, x0, side, horizontal=False)
+                sills.append((x0, side, False))
     start = (1.0, (c0 + c1) / 2)
     kinds = P['rooms'][:n_top] + P['rooms'][n_top:]
     props, foot = _furnish(rng, rooms, doors, bool(asset_meta()), kinds)
@@ -244,7 +250,7 @@ def generate_layout(seed: int, preset: str = 'care_home', n_casualties: int | No
     place('shelf', (0.4, 0.82, 1.36), 20.0, room_ok=False)
     for k in range(N_SPARE):  # parked outside the building, cold and invisible until "start a fire here"
         things.append(Thing(f'spare{len(things)}', 'spare', (-3.0 - 2.0 * k, -3.0), (0.6, 0.6, 0.9), 20.0))
-    return Layout(W, H, walls, things, start, seed, rooms, props, preset, kinds)
+    return Layout(W, H, walls, things, start, seed, rooms, props, preset, kinds, sills)
 
 
 # ---------------------------------------------------------------- MJCF
@@ -329,19 +335,24 @@ def _thing_geoms(i: int, t: Thing, rng, meta) -> str:
 
 
 def _robot() -> str:
-    wheels = []
-    for s in (-1, 1):
-        for k, x in enumerate((-0.17, -0.06, 0.06, 0.17)):
-            wheels.append(f'<geom type="cylinder" size="0.045 0.035" pos="{x} {0.165 * s} 0.05" euler="90 0 0" '
-                          f'material="wheel" contype="0" conaffinity="0" mass="0.05"/>')
+    """Six-wheel skid-steer rover on a free joint: moves only through wheel-floor friction (see drive.py).
+    Wheels sit in group 1 so the robot's own radar and line-of-sight rays never hit them."""
+    wheels, motors = [], []
+    for side, y in (('L', drive.HALF_TRACK), ('R', -drive.HALF_TRACK)):
+        for k, x in enumerate((-0.15, 0.0, 0.15)):
+            n = f'{side}{k}'
+            wheels.append(f"""<body name="wheel{n}" pos="{x} {y} {drive.WHEEL_R}">
+        <joint name="susp{n}" type="slide" axis="0 0 1" range="-0.02 0.02" limited="true" stiffness="1000" damping="20" springref="-0.0082"/>
+        <joint name="spin{n}" type="hinge" axis="0 1 0" damping="0.002" armature="0.001"/>
+        <geom name="tyre{n}" type="cylinder" size="{drive.WHEEL_R} 0.025" euler="90 0 0" material="track" mass="0.15" group="1"
+              friction="0.8 0.005 0.0002" condim="4" priority="1"/>
+        <geom name="hub{n}" type="cylinder" size="0.03 0.027" euler="90 0 0" material="wheel" mass="0.01" group="1" contype="0" conaffinity="0"/>
+      </body>""")
     return f"""<body name="scout" pos="__START__">
-      <joint name="x" type="slide" axis="1 0 0" damping="1"/>
-      <joint name="y" type="slide" axis="0 1 0" damping="1"/>
-      <joint name="yaw" type="hinge" axis="0 0 1" damping="0.2"/>
-      <geom name="chassis" type="box" size="0.21 0.12 0.055" pos="0 0 0.1" material="chassis" mass="3"/>
-      <geom name="deck" type="box" size="0.16 0.1 0.015" pos="-0.02 0 0.17" material="deck" mass="0.2"/>
-      <geom name="trackL" type="capsule" size="0.054 0.2" pos="0 0.165 0.056" euler="0 90 0" material="track" mass="0.5"/>
-      <geom name="trackR" type="capsule" size="0.054 0.2" pos="0 -0.165 0.056" euler="0 90 0" material="track" mass="0.5"/>
+      <freejoint name="scout_free"/>
+      <site name="imu" pos="0 0 0.12"/>
+      <geom name="chassis" type="box" size="0.21 0.13 0.045" pos="0 0 0.115" material="chassis" mass="4"/>
+      <geom name="deck" type="box" size="0.16 0.1 0.015" pos="-0.02 0 0.175" material="deck" mass="0.2"/>
       {chr(10).join('      ' + w for w in wheels).strip()}
       <geom name="mast" type="cylinder" size="0.022 0.07" pos="0.06 0 0.25" material="deck" mass="0.1"/>
       <geom name="head" type="box" size="0.05 0.08 0.035" pos="0.08 0 0.33" material="head" mass="0.15"/>
@@ -353,6 +364,39 @@ def _robot() -> str:
       <camera name="thermal" pos="0.15 0 0.33" xyaxes="0 -1 0 0 0 1" fovy="43.6"/>
       <camera name="chase" mode="trackcom" pos="-0.9 0 2.8" xyaxes="0 -1 0 0.85 0 0.53" fovy="70"/>
     </body>"""
+
+
+def _motors() -> str:
+    return ''.join(f'<motor name="m{s}{k}" joint="spin{s}{k}" ctrlrange="-{drive.STALL_NM} {drive.STALL_NM}"/>'
+                   for s in 'LR' for k in range(3))
+
+
+def _rough_floor(layout: Layout) -> str:
+    """Door sills (8-20 mm) and loose fallen boards. Own random stream, so the floors in splits.json keep their
+    walls, people and fires. The boards are flat enough to drive over but tilt and slow the rover."""
+    rng = np.random.default_rng(layout.seed + 2000)
+    out = []
+    for k, (x, y, horizontal) in enumerate(layout.doors):
+        h = float(rng.uniform(0.004, 0.010))
+        sx, sy = (DOOR_W / 2, 0.05) if horizontal else (0.05, DOOR_W / 2)
+        out.append(f'<geom name="sill{k}" type="box" pos="{_f(x, y, h)}" size="{_f(sx, sy, h)}" material="skirting"/>')
+    for k in range(2 * len(layout.rooms)):
+        x0, y0, x1, y1 = layout.rooms[k % len(layout.rooms)]
+        x, y = rng.uniform(x0 + 0.5, x1 - 0.5), rng.uniform(y0 + 0.5, y1 - 0.5)
+        if any(math.dist((x, y), t.xy) < 0.9 for t in layout.things):
+            continue
+        size = _f(rng.uniform(0.08, 0.2), rng.uniform(0.04, 0.1), rng.uniform(0.004, 0.009))
+        out.append(f'<body name="board{k}" pos="{_f(x, y, 0.02)}" euler="0 0 {rng.uniform(0, 180):.0f}"><freejoint/>'
+                   f'<geom type="box" size="{size}" material="char" density="500"/></body>')
+    return '\n    '.join(out)
+
+
+def set_robot_pose(m, d, x: float, y: float, yaw: float) -> None:
+    """Teleport the rover (tests and tools only)."""
+    a = m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, 'scout_free')]
+    d.qpos[a:a + 7] = [x, y, 0.0, math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]
+    d.qvel[:6] = 0
+    mujoco.mj_forward(m, d)
 
 
 def build_mjcf(layout: Layout) -> str:
@@ -465,14 +509,14 @@ def build_mjcf(layout: Layout) -> str:
     {chr(10).join('    ' + w for w in walls).strip()}
     {_robot().replace('__START__', _f(sx, sy, 0.0))}
     {chr(10).join('    ' + t for t in things).strip()}
+    {_rough_floor(layout)}
     {chr(10).join('    ' + p for p in props).strip()}
     {chr(10).join('    ' + s for s in smoke).strip()}
   </worldbody>
   <actuator>
-    <velocity name="ax" joint="x" kv="50" ctrlrange="-1 1"/>
-    <velocity name="ay" joint="y" kv="50" ctrlrange="-1 1"/>
-    <velocity name="ayaw" joint="yaw" kv="10" ctrlrange="-1.5 1.5"/>
+    {_motors()}
   </actuator>
+  <sensor><gyro name="gyro" site="imu"/><accelerometer name="accel" site="imu"/></sensor>
 </mujoco>"""
 
 

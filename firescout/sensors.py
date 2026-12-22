@@ -22,6 +22,7 @@ MAX_RANGE = 6.0
 BREATH_RANGE = 3.0
 COMMS_RANGE = 9.0
 H, W = 120, 160
+GEOM_T = int(mujoco.mjtObj.mjOBJ_GEOM)   # int: comparing arrays with the enum itself is ~1000x slower
 BREATH_DROP0, BREATH_DROP1 = 0.05, 0.15   # per-sample dropout probability at contact / at BREATH_RANGE
 BREATH_PET = 0.45        # mean sample from a warm pet in the beam (weak, irregular breather)
 BREATH_VIB_P = 0.10      # chance a radiator/pipe in the beam produces a breathing-like sample
@@ -66,7 +67,7 @@ class Sensors:
         # geom -> thing index (or -1 wall/floor, -2 scout)
         body_to_thing = {b: i for i, b in enumerate(self.thing_body)}
         gb = model.geom_bodyid
-        self.geom_thing = np.array([body_to_thing.get(int(b), -2 if b == self.scout_body else -1)
+        self.geom_thing = np.array([body_to_thing.get(int(b), -2 if model.body_rootid[b] == self.scout_body else -1)
                                     for b in gb], dtype=np.int32)
         self.floor_geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'floor')
         self.cam = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, 'thermal')
@@ -79,6 +80,7 @@ class Sensors:
         self.vopt.geomgroup[MESH_GROUP] = 0
         self.vopt_rgb.geomgroup[MESH_GROUP] = 1
         self.ray_groups = np.array([1, 0, 0, 1, 0, 0], np.uint8)  # walls/people/debris + box colliders
+        self.los_groups = np.array([1, 0, 1, 1, 1, 1], np.uint8)  # everything except wheels and flames
         fy = (H / 2) / math.tan(math.radians(model.cam_fovy[self.cam]) / 2)
         u, v = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
         self._ray_cam = np.stack([(u - W / 2) / fy, -(v - H / 2) / fy, -np.ones_like(u)], -1)  # per-pixel, z=-1
@@ -111,22 +113,40 @@ class Sensors:
         lut[-1] = AMBIENT_C
         return lut
 
+    def _ids_and_depth(self):
+        """Geom id per pixel (-1 = background) + metric depth from ONE render of the current scene. Same maths as
+        mujoco.Renderer's segmentation and depth modes, which would draw the scene twice."""
+        r = self.r
+        flags = r.scene.flags.copy()
+        r.scene.flags[mujoco.mjtRndFlag.mjRND_SEGMENT] = 1
+        r.scene.flags[mujoco.mjtRndFlag.mjRND_IDCOLOR] = 1
+        if r._gl_context:
+            r._gl_context.make_current()
+        rgb, z = np.empty((H, W, 3), np.uint8), np.empty((H, W), np.float32)
+        mujoco.mjr_render(r._rect, r.scene, r._mjr_context)
+        mujoco.mjr_readPixels(rgb, z, r._rect, r._mjr_context)
+        r.scene.flags[:] = flags
+        seg = rgb[..., 0].astype(np.int64) | rgb[..., 1].astype(np.int64) << 8 | rgb[..., 2].astype(np.int64) << 16
+        lut = np.full(r.scene.ngeom + 1, -1, np.int64)
+        for g in r.scene.geoms[:r.scene.ngeom]:
+            if g.segid != -1 and g.objtype == GEOM_T:
+                lut[g.segid + 1] = g.objid
+        near = np.float32(self.m.vis.map.znear * self.m.stat.extent)
+        far = np.float32(self.m.vis.map.zfar * self.m.stat.extent)
+        cc = np.float32(0.5) * ((far + near) / (far - near)) - np.float32(0.5)
+        dd = far * near / (far - near)
+        depth = (dd / (z.astype(np.float64) + cc)).astype(np.float32)
+        ids = lut[seg]
+        return (np.flipud(ids), np.flipud(depth)) if r._gl_context else (ids, depth)
+
     def _thermal_and_depth(self):
         r = self.r
         r.update_scene(self.d, self.cam, scene_option=self.vopt)
         r.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0  # no mirror images of fires on the floor
         r.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
         r.scene.flags[mujoco.mjtRndFlag.mjRND_SKYBOX] = 0
-        r.enable_segmentation_rendering()
-        seg = r.render()
-        r.disable_segmentation_rendering()
-        ids = seg[:, :, 0].astype(np.int64)
-        is_geom = seg[:, :, 1] == mujoco.mjtObj.mjOBJ_GEOM
-        ids = np.where(is_geom & (ids >= 0), ids, -1)
+        ids, depth = self._ids_and_depth()
         thermal = self._geom_temps()[ids]
-        r.enable_depth_rendering()
-        depth = r.render().astype(np.float32)
-        r.disable_depth_rendering()
         # surfaces that are not people/objects (walls, floor, furniture) take the local heat field
         surface = np.where(ids >= 0, self.geom_thing[np.clip(ids, 0, None)] < 0, True)
         pts = self.d.cam_xpos[self.cam] + (self._ray_cam * depth[..., None]) @ self.d.cam_xmat[self.cam].reshape(3, 3).T
@@ -201,7 +221,7 @@ class Sensors:
         if dist < 1e-6:
             return True
         gid = np.array([-1], dtype=np.int32)
-        hit = mujoco.mj_ray(self.m, self.d, pnt, vec / dist, None, 1, self.scout_body, gid)
+        hit = mujoco.mj_ray(self.m, self.d, pnt, vec / dist, self.los_groups, 1, self.scout_body, gid)
         return hit < 0 or hit >= dist - 0.6 or self.geom_thing[gid[0]] >= 0
 
     def _breath(self, target):

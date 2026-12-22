@@ -26,6 +26,7 @@ import numpy as np
 
 import audio
 import brain as B
+import drive
 import model_client
 import report
 import scene
@@ -641,6 +642,7 @@ def main(seed: int = 11, use_rerun: bool = False, save: str | None = None, ignit
     heard_window: dict[int, int] = {}
     last_breath = -99.0
     m, d = scene.load(L)
+    drv = drive.Drive(m, d)
     w = BrainWorker(m, d, L, seed, use_rerun)
     if use_rerun:
         rerun_init(save)
@@ -666,12 +668,12 @@ def main(seed: int = 11, use_rerun: bool = False, save: str | None = None, ignit
             tm = [frame0]
             if d.time >= next_brain and w.ready.is_set():  # brain tick on the worker at 10 Hz sim time
                 if w.obs is not None:
-                    d.ctrl[:] = [w.cmd.vx, w.cmd.vy, w.cmd.wz]
+                    drv.set(*drive.to_body(w.cmd, w.s._yaw()))
                 w.kick()
                 next_brain = d.time + BRAIN_DT
             target = sim0 + (time.perf_counter() - wall0)  # physics in real time (waits for a slow brain)
             while d.time < target and d.time < next_brain + BRAIN_DT:
-                mujoco.mj_step(m, d)
+                drv.step()
             if d.time < target - 0.5:  # brain fell behind: don't fast-forward later
                 wall0, sim0 = time.perf_counter(), d.time
             tm.append(time.perf_counter())
