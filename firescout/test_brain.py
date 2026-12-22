@@ -501,3 +501,35 @@ def test_scan_matching_cancels_most_of_a_growing_odometry_error():
     left = math.dist((x, y), (1.3, 4.0))
     raw = math.dist(o.pose[:2], (1.3, 4.0))
     assert left < 0.4 * raw, (left, raw)
+
+
+# ---------------------------------------------------------------- heat and verification order
+def test_paths_keep_away_from_a_known_fire():
+    from brain import FIRE_KEEP_OUT
+    g = Grid(8, 6)
+    g.occ[:] = 0
+    fire = (4.0, 3.0, 600.0)
+    p = astar(cost_map(g, fires=[fire]), g.to_cell(1.0, 3.0), g.to_cell(7.0, 3.0))
+    assert p and min(math.dist(g.to_world(*c), fire[:2]) for c in p) > FIRE_KEEP_OUT + 0.4
+
+
+def test_robot_ringed_by_heat_still_gets_a_way_out():
+    b = Brain(12, 8, (6.0, 4.0))
+    b.grid.occ[:] = 0
+    r = np.hypot(b._cx - 6.0, b._cy - 4.0)
+    b.grid.heat[(r > 0.7) & (r < 1.2)] = 400
+    cmd = b.step(obs(pose=(6.0, 4.0, 0.0), self_temp_c=70))
+    assert b.mode == 'RETREAT' and math.dist(b.grid.to_world(*b.goal), (6.0, 4.0)) > 1.2
+    assert abs(cmd.vx) + abs(cmd.vy) + abs(cmd.wz) > 0.1
+
+
+def test_checks_the_near_likely_person_before_a_far_speck():
+    b = Brain(12, 8, (2.0, 4.0))
+    b.grid.occ[:] = 0
+    b.step(obs(pose=(2.0, 4.0, 0.0)))
+    speck = Track(8, 'warm', (10.0, 4.0), deque([33.0] * 5), deque([True] * 5), 0.3, 0.2, conf=0.73)
+    body = Track(9, 'warm', (4.0, 5.0), deque([36.0] * 5), deque([True] * 5), 1.6, 0.4, conf=0.92)
+    assert b._pick_verify([speck, body])[0] is body
+    assert b._pick_verify([speck])[0] is None            # still floor to search: not worth an 8 m drive yet
+    speck.responsive = True
+    assert b._pick_verify([speck])[0] is speck           # but a voice is

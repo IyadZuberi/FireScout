@@ -144,13 +144,14 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         cas = [rig.to_brain(c) for c in cas]
     cmd = B.Command(0, 0, 0)
     steps = int(round(DT / m.opt.timestep))
-    err = []
+    err, hottest = [], 0.0
     lat, breaches, t_first, t_found, dist_m, last = [], 0, None, [None] * len(cas), 0.0, s._robot_xy()
     tick0 = time.perf_counter()
     while d.time < t_max:
         o = rig.observe(cmd.want_breath_xy) if honest else s.observe(cmd.want_breath_xy)
         cmd = b.step(o)
         lat.append(b.timings['total'])
+        hottest = max(hottest, o.self_temp_c)
         rxy = s._robot_xy()
         if rig is not None:
             err.append(rig.pose_error())
@@ -177,7 +178,7 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
     return dict(seed=seed, preset=preset, honest=honest, pose_err_m=None if rig is None else round(err[-1], 2),
                 pose_err_mean_m=round(float(np.mean(err)), 3) if err else None, pose_err_max_m=round(max(err), 2) if err else None,
                 t_first_casualty=t_first, found=found, total_casualties=len(cas),
-                t_found=t_found, outcomes=[outcome(b, c) for c in cas], dist_m=round(dist_m, 1), end_mode=b.mode,
+                t_found=t_found, outcomes=[outcome(b, c) for c in cas], dist_m=round(dist_m, 1), end_mode=b.mode, max_self_c=round(hottest, 1),
                 false_pins=false_pins, possible=possible, heat_breaches=breaches,
                 scanned_pct=round(100.0 * (b.grid.scanned & (b.grid.occ == 0)).sum() / max(1, (b.grid.occ == 0).sum()), 1),
                 loop_ms_p50=round(float(np.percentile(lat, 50)), 1), loop_ms_p95=round(float(np.percentile(lat, 95)), 1),

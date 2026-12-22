@@ -177,7 +177,8 @@ def report(variant: str, split: str) -> str:
             f"{f.sum() / max(1, pins):.1%} (Wilson {plo:.1%}-{phi:.1%}) | scanned mean "
             f"{np.mean([r['scanned_pct'] for r in rows]):.1f}% | pose error mean "
             f"{np.mean([r.get('pose_err_mean_m') or 0 for r in rows]):.2f} m, worst {max(r.get('pose_err_max_m') or 0 for r in rows):.2f} m | t_first median {np.median(tf) if tf else None} "
-            f"({len(tf)} floors) | breaches {sum(r['heat_breaches'] for r in rows)} | "
+            f"({len(tf)} floors) | hottest robot {max(r.get('max_self_c') or 0 for r in rows):.0f} C, over 80 C on "
+            f"{sum((r.get('max_self_c') or 0) > 80 for r in rows)} floors | breaches {sum(r['heat_breaches'] for r in rows)} | "
             f"never-clear violations {sum(not r['never_clear'] for r in rows)}")
 
 

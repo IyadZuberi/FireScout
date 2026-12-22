@@ -91,15 +91,28 @@ def integrate_ranges(grid: Grid, pose, ranges, max_range: float = 6.0) -> None:
             grid.evidence(cells[-1], 0.9)
 
 
-def cost_map(grid: Grid, no_go_c: float = NO_GO_C) -> np.ndarray:
-    """Traversal cost per cell; np.inf = forbidden (wall, inflated wall, or > no_go_c)."""
+FIRE_KEEP_OUT, FIRE_AVOID = 0.9, 2.0   # m from a fire seat: never planned through / increasingly expensive
+
+
+def cost_map(grid: Grid, no_go_c: float = NO_GO_C, fires=(), escape: bool = False) -> np.ndarray:
+    """Traversal cost per cell; np.inf = forbidden (wall, inflated wall, or > no_go_c). `fires` adds clearance around
+    known fire seats. `escape` makes heat very expensive instead of forbidden: a robot already in it must get out."""
     heat_eff = np.maximum(grid.heat, cv2.GaussianBlur(grid.heat, (0, 0), 0.5 / grid.res))
     cost = 1.0 + np.maximum(0.0, (heat_eff - 40.0) / 50.0) + grid.gas / 500.0
     cost = np.where(grid.occ == -1, 1.5 + cost - 1.0, cost)
     wall_d = cv2.distanceTransform((grid.occ != 1).astype(np.uint8), cv2.DIST_L2, 5) * grid.res
     cost += 4.0 * np.clip((0.5 - wall_d) / (0.5 - ROBOT_R), 0.0, 1.0)   # prefer the middle of corridors and doorways
     known = cv2.dilate((grid.occ == 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    cost[(wall_d < ROBOT_R) | (heat_eff > no_go_c) | ~known] = np.inf   # never plan far into unseen space
+    hot = heat_eff > no_go_c
+    if fires:
+        yy, xx = np.mgrid[0:grid.rows, 0:grid.cols]
+        fd = np.min([np.hypot((xx + 0.5) * grid.res - f[0], (yy + 0.5) * grid.res - f[1]) for f in fires], axis=0)
+        cost += 15.0 * np.clip((FIRE_AVOID - fd) / (FIRE_AVOID - FIRE_KEEP_OUT), 0.0, 1.0) ** 2
+        hot |= fd < FIRE_KEEP_OUT
+    if escape:
+        cost[hot] += 60.0
+        hot = np.zeros_like(hot)
+    cost[(wall_d < ROBOT_R) | hot | ~known] = np.inf      # never plan far into unseen space
     return cost.astype(np.float32)
 
 
@@ -272,6 +285,7 @@ class Track:
     breath_n: int = 0
     responsive: bool = False   # heard calling (mic bearing matched this track)
     verify_tries: int = 0
+    seen_t: float = -99.0       # last time the thermal camera actually saw it
     instruct: str | None = None   # 'EVACUATE' | 'SHELTER' | 'NO_RESPONSE' once the robot has spoken to this person
     instruct_t: float = 0.0
     instruct_xy: tuple | None = None
@@ -348,6 +362,7 @@ class Tracker:
                 best.width_m, best.height_m = max(best.width_m, b.width_m), max(best.height_m, b.height_m)
             best.temps.append(b.temp_c)
             best.hits.append(True)
+            best.seen_t = t
             matched.add(best.id)
         for tr in self.tracks:
             if tr.id not in matched and visible(tr.xy):
@@ -358,6 +373,7 @@ class Tracker:
             if dup is None:
                 keep.append(tr)
             else:
+                dup.seen_t = max(dup.seen_t, tr.seen_t)
                 dup.width_m, dup.height_m = max(dup.width_m, tr.width_m), max(dup.height_m, tr.height_m)
                 if dup.state != 'pinned' and (tr.breath or 0) > (dup.breath or 0):
                     dup.state, dup.breath, dup.conf = tr.state, tr.breath, tr.conf
@@ -421,7 +437,8 @@ REJECT_CONF = 0.2
 BREATH_OK = 0.5
 BREATH_RANGE = 2.5
 BREATH_SAMPLES = 20  # ~1 s of radar micro-motion before deciding
-VERIFY_TIMEOUT = 15.0
+VERIFY_TIMEOUT = 12.0     # s on top of the time needed to drive there
+VERIFY_DETOUR = 5.0       # m of driving accepted to check someone while there is still floor to search
 SELF_TEMP_LIMIT = 60.0
 SPEED = 0.4
 GAIN_R = 3.0              # m: floor one stop can thermally scan (camera useful range 4 m)
@@ -599,7 +616,7 @@ class Brain:
         self._verify_fail: dict[int, float] = {}
         self._dist = None
         self._parent = None
-        self._verify_t0 = 0.0
+        self._verify_t0, self._verify_budget = 0.0, VERIFY_TIMEOUT
         self.last_blobs: list[Blob] = []
         self.voice_hint = None           # (x, y, world bearing, t) of an unexplained shout
         self.ic_mode: str | None = None  # None | 'STOP' | 'RECALL'
@@ -824,6 +841,7 @@ class Brain:
         if vt is not None and obs.breath is not None:
             vt.breath_n += 1
             vt.breath = (vt.breath or 0.0) + (obs.breath - (vt.breath or 0.0)) / vt.breath_n
+        eligible = []
         for tr in self.tracker.tracks:
             if tr.kind != 'warm' or tr.state == 'pinned' or tr.ic is not None:
                 continue
@@ -845,7 +863,7 @@ class Brain:
                         self.emit('PIN', 'thermal+radar', f'casualty#{tr.id} at ({tr.xy[0]:.1f},{tr.xy[1]:.1f}) '
                                   f'conf {tr.conf:.2f} breathing {tr.breath:.2f}', 'added to rescue route',
                                   'two-sensor-confirm')
-                    elif tr.verify_tries < 2 and tr.conf >= VERIFY_CONF:  # second opinion from another angle
+                    elif tr.verify_tries < 3 and tr.conf >= VERIFY_CONF:  # second opinion from another angle
                         tr.verify_tries += 1
                         tr.verify_from = (obs.pose[0], obs.pose[1])
                         self.emit('POSSIBLE', 'radar', f'track#{tr.id} conf {tr.conf:.2f} breathing {tr.breath:.2f}',
@@ -862,16 +880,20 @@ class Brain:
             elif len(tr.hits) >= 3 and tr.conf >= VERIFY_CONF and self.verify_id is None \
                     and self.mode != 'RETREAT' and tr.state == 'candidate' \
                     and self.t - self._verify_fail.get(tr.id, -99.0) >= 10.0 and self._sem_allows(tr):
+                eligible.append(tr)
+        if eligible and self.verify_id is None and self.mode != 'RETREAT':
+            tr, drive_m = self._pick_verify(eligible)
+            if tr is not None:
                 tr.state = 'verify'
                 self.verify_id = tr.id
-                self._verify_t0 = self.t
+                self._verify_t0, self._verify_budget = self.t, VERIFY_TIMEOUT + drive_m / 0.25
                 self.mode = 'VERIFY'
                 self.emit('VERIFY', 'thermal', f'track#{tr.id} {np.median(tr.temps):.0f}°C conf {tr.conf:.2f}',
                           'second look + radar breath check', 'uncertain->verify')
         t2 = time.perf_counter()
 
         # ---- safety gate + planning
-        cost = cost_map(g)
+        cost = cost_map(g, fires=self.fires, escape=self.mode == 'RETREAT')
         free_escape(cost, g, here)
         blocked = any(not np.isfinite(cost[c]) for c in self.path)
         if self._dist is None or blocked or self._ticks % 5 == 1:  # 4 Hz global plan, instant on block
@@ -990,13 +1012,16 @@ class Brain:
                           'retreating to coolest known area', rule)
                 self.mode = 'RETREAT'
                 self.verify_id = None
-            target = self.start_cell if obs.battery < 0.15 else self._coolest(here)
+                cost = cost_map(g, fires=self.fires, escape=True)     # replan at once with an open way out
+                free_escape(cost, g, here)
+                self._dist, self._parent = dist, parent = dijkstra(cost, here)
+            target = self.start_cell if obs.battery < 0.15 else self._coolest(here, dist)
             return self._drive_to(target, obs, cost, dist, parent)
         if self.mode == 'RETREAT':
             if obs.self_temp_c < SELF_TEMP_LIMIT - 10:
                 self.mode = 'EXPLORE'
             else:
-                return self._drive_to(self._coolest(here), obs, cost, dist, parent)
+                return self._drive_to(self._coolest(here, dist), obs, cost, dist, parent)
 
         # 2. Incident Commander orders (below safety, above autonomy)
         if self.ic_mode == 'STOP':
@@ -1027,15 +1052,17 @@ class Brain:
         vt = self.track(self.verify_id) if self.verify_id else None
         if vt is not None and vt.state in ('pinned', 'rejected'):
             self.verify_id, vt = None, None
-        if vt is not None and self.t - self._verify_t0 > VERIFY_TIMEOUT and vt.breath_n < BREATH_SAMPLES:
+        if vt is not None and self.t - self._verify_t0 > self._verify_budget and vt.breath_n < BREATH_SAMPLES:
             self.emit('POSSIBLE', 'thermal', f'track#{vt.id} conf {vt.conf:.2f}, no radar line of sight '
-                      f'in {VERIFY_TIMEOUT:.0f}s', 'kept as POSSIBLE casualty, exploring on', 'verify-timeout')
+                      f'in {self._verify_budget:.0f}s', 'kept as POSSIBLE casualty, exploring on', 'verify-timeout')
             vt.state = 'candidate'
             self._verify_fail[vt.id] = self.t
             self.verify_id, vt = None, None
         if vt is not None:
             self.mode = 'VERIFY'
-            if math.dist((x, y), vt.xy) <= BREATH_RANGE and self.grid_los(here, g.to_cell(*vt.xy)):
+            in_sight = self.t - vt.seen_t < 0.3 or self.grid_los(here, g.to_cell(*vt.xy))
+            again = vt.verify_from is not None and vt.breath_n == 0 and math.dist((x, y), vt.verify_from) < 0.8
+            if math.dist((x, y), vt.xy) <= BREATH_RANGE and in_sight and not again:
                 face = math.atan2(vt.xy[1] - y, vt.xy[0] - x)
                 return Command(0.0, 0.0, float(np.clip(2.0 * _wrap(face - yaw), -1.5, 1.5)), vt.xy)
             target = self._near(vt.xy, dist, avoid=vt.verify_from)
@@ -1272,6 +1299,26 @@ class Brain:
         self._sem_rows = opts
         m.submit(summary, img, self.map_version, self.t, {k: tuple(v['xy']) for k, v in opts.items()})
 
+    def _pick_verify(self, tracks):
+        """Best possible person to check now: likely and close first. Far ones wait until the search passes them or
+        nothing is left to explore; a voice always justifies the drive. Returns (track, metres to drive) or (None, 0)."""
+        if self._dist is None:
+            return tracks[0], 0.0
+        best, best_m, best_u = None, 0.0, -math.inf
+        for tr in tracks:
+            i, j = self.grid.to_cell(*tr.xy)
+            k = int(2.3 / RES)
+            box = self._dist[max(0, i - k):i + k + 1, max(0, j - k):j + k + 1]
+            m = float(box.min()) * RES if box.size else math.inf
+            if not math.isfinite(m):
+                continue
+            if m > VERIFY_DETOUR and not tr.responsive and self._no_target == 0 and self._sem_pref != tr.id:
+                continue
+            u = tr.conf + 0.3 * tr.responsive - 0.08 * m - 0.1 * tr.verify_tries
+            if u > best_u:
+                best, best_m, best_u = tr, m, u
+        return best, best_m
+
     def _look(self, obs) -> float | None:
         """Turn on the spot when a good patch of floor is in direct reach but outside the 57 deg camera view
         (rooms passed on the way, the area behind the door). Returns a turn rate, or None to drive on."""
@@ -1314,11 +1361,16 @@ class Brain:
             return tuple(int(v) for v in np.unravel_index(np.argmin(np.where(goal_mask, dist, np.inf)), dist.shape))
         return tuple(int(v) for v in np.unravel_index(np.argmax(score), score.shape))
 
-    def _coolest(self, here):
+    def _coolest(self, here, dist):
+        """Coolest reachable cell near here. Air heat falls off with distance from the fires it has seen."""
         g = self.grid
         d = np.hypot(self._cx - self._cx[here], self._cy - self._cy[here])
         heat = np.maximum(g.heat, cv2.GaussianBlur(g.heat, (0, 0), 0.5 / RES))
-        cand = np.where((g.occ == 0) & (d <= 6.0), heat + 0.5 * d, np.inf)
+        for fx, fy, ft in self.fires:
+            heat = heat + ft * np.exp(-np.hypot(self._cx - fx, self._cy - fy) / 0.8)
+        cand = np.where((g.occ == 0) & (d <= 6.0) & np.isfinite(dist), heat + 0.02 * dist, np.inf)
+        if not np.isfinite(cand).any():
+            return here
         return tuple(int(v) for v in np.unravel_index(np.argmin(cand), cand.shape))
 
     def grid_los(self, a, b) -> bool:
@@ -1369,6 +1421,8 @@ class Brain:
     def _pick_speed(self, x, y) -> tuple[float, str]:
         """Fast where the next 3 m are mapped, scanned and cool; slow near heat or a casualty; normal otherwise."""
         g = self.grid
+        if self.mode == 'RETREAT':
+            return FAST_SPEED, 'fast: leaving the heat'
         ahead = self.path[:int(3.0 / RES)]
         heat = max((float(g.heat[c]) for c in ahead), default=AMBIENT_C)
         near_person = any(t.kind == 'warm' and t.state in ('pinned', 'verify') and math.dist(t.xy, (x, y)) < 1.5
