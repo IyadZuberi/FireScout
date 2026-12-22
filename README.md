@@ -1,5 +1,9 @@
 # FireScout
 
+> **Work in progress on this branch.** The robot is now a physical six-wheel skid-steer rover (motor torque, slip,
+> suspension) with wheel + gyro odometry and scan matching. The results table and robot description below, and
+> `firescout/results.md`, describe the earlier hackathon version and have not been re-measured yet.
+
 **An autonomous scout robot that searches a smoke-filled building for people before firefighters go in.**
 Built for the AgentVerse 2026 Robotics track. Simulator: **MuJoCo** (physics, sensors, agent). Live view: a browser
 IC console (three.js) that only draws the MuJoCo state.
