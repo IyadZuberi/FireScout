@@ -2,7 +2,9 @@ import math
 
 import numpy as np
 
-from brain import Grid, astar, cost_map, frontiers, integrate_ranges, rescue_route
+from brain import RES, Grid, astar, cost_map, frontiers, integrate_ranges, rescue_route
+
+K = int(0.25 / RES)   # cells per 0.25 m
 
 
 # ---------------- Task 3: map + planners
@@ -15,16 +17,16 @@ def open_grid(w=4, h=4):
 
 def test_astar_avoids_no_go():
     g = open_grid()
-    g.heat[6:10, 0:12] = 600  # hot band with a gap on the right (x 3..4 m)
+    g.heat[6 * K:10 * K, 0:12 * K] = 600  # hot band with a gap on the right (x 3..4 m)
     c = cost_map(g)
     p = astar(c, g.to_cell(0.5, 0.5), g.to_cell(0.5, 3.5))
     assert p is not None and all(np.isfinite(c[i, j]) for i, j in p)
-    assert max(j for _, j in p) >= 12  # went through the gap
+    assert max(j for _, j in p) >= 12 * K  # went through the gap
 
 
 def test_astar_none_when_fully_blocked():
     g = open_grid()
-    g.heat[6:10, :] = 600
+    g.heat[6 * K:10 * K, :] = 600
     assert astar(cost_map(g), g.to_cell(0.5, 0.5), g.to_cell(0.5, 3.5)) is None
 
 
@@ -154,7 +156,7 @@ def test_retreat_when_fire_dragged_onto_robot():
     b = Brain(12, 8, (2.0, 4.0))
     b.step(obs(pose=(2.0, 4.0, 0.0)))
     i, j = b.grid.to_cell(2.0, 4.0)
-    b.grid.heat[i - 1:i + 2, j - 1:j + 2] = 600
+    b.grid.heat[i - K:i + 2 * K, j - K:j + 2 * K] = 600
     b.step(obs(t=0.05, pose=(2.0, 4.0, 0.0)))
     assert b.mode == 'RETREAT'
 
@@ -162,7 +164,7 @@ def test_retreat_when_fire_dragged_onto_robot():
 def test_hold_not_crash_when_all_blocked():
     b = Brain(4, 4, (0.5, 0.5))
     b.grid.occ[:] = 0
-    b.grid.heat[8:, :] = 600  # cool pocket rows 0-7 (y<2 m), rest no-go, no frontiers
+    b.grid.heat[8 * K:, :] = 600  # cool pocket rows 0-7 (y<2 m), rest no-go, no frontiers
     b.grid.scanned[:] = True  # already looked at everything reachable
     for k in range(21):  # 1 s grace before HOLD
         cmd = b.step(obs(t=k * 0.05, pose=(0.5, 0.5, 0)))
@@ -181,7 +183,7 @@ def test_comms_loss_queues_and_continues():
     b = Brain(12, 8, (0.6, 4.0))
     cmd = b.step(obs(comms=False))
     assert b.mode == 'EXPLORE' and b.outbox and b.cards[-1].kind == 'COMMS'
-    assert abs(cmd.vx) + abs(cmd.vy) > 0
+    assert abs(cmd.vx) + abs(cmd.vy) + abs(cmd.wz) > 0   # driving or turning to look
 
 
 def test_verify_requests_breath_then_pins():
@@ -315,7 +317,7 @@ def test_adaptive_speed_fast_when_known_and_cool_slow_near_heat():
     cmd = b.step(obs(pose=(8.0, 4.0, math.pi)))
     assert math.hypot(cmd.vx, cmd.vy) > 0.55
     i, j = b.grid.to_cell(7.0, 4.0)
-    b.grid.heat[i - 1:i + 2, j - 1:j + 2] = 120
+    b.grid.heat[i - K:i + 2 * K, j - K:j + 2 * K] = 120
     cmd = b.step(obs(t=0.1, pose=(8.0, 4.0, math.pi)))
     assert math.hypot(cmd.vx, cmd.vy) < 0.3
 
@@ -327,9 +329,9 @@ def test_depth_edge_tells_furniture_from_wall():
     b.step(obs(pose=(2.0, 4.0, 0.0), depth=dp))
     sem = b.semantic()
     i, j = b.grid.to_cell(3.3, 4.0)
-    assert (sem[i - 1:i + 2, j - 1:j + 3] == 2).any()      # furniture
+    assert (sem[i - K:i + 2 * K, j - K:j + 3 * K] == 2).any()      # furniture
     i, j = b.grid.to_cell(8.0, 4.0)
-    assert (sem[i - 2:i + 3, j - 2:j + 3] == 1).any()      # wall (tall, top never seen)
+    assert (sem[i - 2 * K:i + 3 * K, j - 2 * K:j + 3 * K] == 1).any()      # wall (tall, top never seen)
 
 
 def test_speaker_evacuates_when_route_safe_else_shelters():
@@ -342,7 +344,7 @@ def test_speaker_evacuates_when_route_safe_else_shelters():
 
     b2 = Brain(12, 8, (1.0, 4.0))
     b2.grid.occ[:] = 0
-    b2.grid.heat[:, 10:13] = 300          # wall of fire between the person and the door (x 2.5-3.25 m)
+    b2.grid.heat[:, 10 * K:13 * K] = 300          # wall of fire between the person and the door (x 2.5-3.25 m)
     b2.fires = [(2.9, 4.0, 600.0)]
     tr2 = _pinned(b2, (6.0, 4.0), responsive=True)
     b2.step(obs(pose=(4.5, 4.0, 0.0)))
@@ -364,10 +366,10 @@ def test_planner_keeps_robot_radius_from_walls():
     from brain import cost_map
     g = Grid(4, 4)
     g.occ[:] = 0
-    g.occ[8, :] = 1                               # wall across the middle (y = 2.0-2.25 m)
+    g.occ[8 * K:9 * K, :] = 1                               # wall across the middle (y = 2.0-2.25 m)
     c = cost_map(g)
-    assert not np.isfinite(c[7, 3]) and not np.isfinite(c[9, 3])   # cells touching the wall are forbidden
-    assert np.isfinite(c[6, 3])
+    assert not np.isfinite(c[8 * K - 1, 3 * K]) and not np.isfinite(c[9 * K, 3 * K])   # cells touching the wall are forbidden
+    assert np.isfinite(c[6 * K, 3 * K])
 
 
 def test_detector_learning_persists_across_missions(tmp_path):
@@ -408,8 +410,8 @@ def test_frontier_choice_prefers_big_unscanned_area_over_nearest():
     b.grid.occ[:] = 0
     b.grid.scanned[:] = True
     ys, xs = np.mgrid[0:b.grid.rows, 0:b.grid.cols]
-    near = (xs >= 8) & (xs <= 10) & (ys >= 14) & (ys <= 17)        # small patch close to the robot (x 2-2.5 m)
-    far = (xs >= 30) & (xs <= 46) & (ys >= 4) & (ys <= 28)         # big unscanned room far to the east
+    near = (xs >= 8 * K) & (xs <= 10 * K) & (ys >= 14 * K) & (ys <= 17 * K)        # small patch close to the robot (x 2-2.5 m)
+    far = (xs >= 30 * K) & (xs <= 46 * K) & (ys >= 4 * K) & (ys <= 28 * K)         # big unscanned room far to the east
     b.grid.scanned[near | far] = False
     mask = (~b.grid.scanned) & (b.grid.occ == 0)
     here = b.grid.to_cell(1.0, 4.0)
@@ -418,3 +420,84 @@ def test_frontier_choice_prefers_big_unscanned_area_over_nearest():
     pick = b._best_frontier(mask, dist)
     assert near[nearest]                                            # the old rule would take the small near patch
     assert far[pick]                                                # the gain/cost rule heads for the big room
+
+
+# ---------------------------------------------------------------- regressions found by tracing missed people
+def test_one_noisy_echo_does_not_close_a_doorway():
+    g = Grid(6, 6)
+    clear, noisy = np.full(36, 6.0), np.full(36, 6.0)
+    noisy[0] = 1.5
+    for r in (clear, clear, noisy, clear):
+        integrate_ranges(g, (1.0, 3.0, 0.0), r)
+    assert g.occ[g.to_cell(2.5, 3.0)] == 0
+
+
+def test_planner_passes_a_one_metre_door():
+    g = Grid(6, 4)
+    g.occ[:] = 0
+    g.occ[:, g.to_cell(3.0, 0)[1]] = 1
+    a, b = g.to_cell(3.0, 1.5)[0], g.to_cell(3.0, 2.5)[0]
+    g.occ[a:b, g.to_cell(3.0, 0)[1]] = 0
+    assert astar(cost_map(g), g.to_cell(1.0, 1.0), g.to_cell(5.0, 3.0)) is not None
+
+
+def test_pinned_person_is_never_moved_or_overwritten_by_a_neighbour():
+    tr = Tracker()
+    pin = Track(1, 'warm', (2.0, 0.0), deque([36.0]), deque([True]), 1.7, 0.4, breath=0.6, conf=0.95, state='pinned')
+    other = Track(2, 'warm', (2.9, 0.0), deque([50.0]), deque([True]), 0.6, 0.5, breath=0.9, conf=0.5, state='verify')
+    tr.tracks, tr._next = [other, pin], 3
+    for k in range(20):
+        tr.update([Blob('warm', (2.8, 0.2), 45.0, 0.6, 0.5)], k * 0.05, (0, 0, 0))
+    assert [t.id for t in tr.tracks] == [1] and pin.state == 'pinned' and pin.xy == (2.0, 0.0)
+
+
+def test_person_hidden_behind_a_wall_is_not_forgotten():
+    b = Brain(12, 8, (2.0, 4.0))
+    th, dp = person_frame()
+    for k in range(4):
+        b.step(obs(t=k * 0.05, pose=(2.0, 4.0, 0.0), thermal=th, depth=dp))
+    tr = b.tracker.tracks[0]
+    cold, wall = np.full((120, 160), 20, np.float32), np.full((120, 160), 0.8, np.float32)
+    for k in range(10):
+        b.step(obs(t=0.3 + k * 0.05, pose=(2.0, 4.0, 0.0), thermal=cold, depth=wall))
+    assert tr in b.tracker.tracks and tr.state != 'rejected' and all(tr.hits)
+
+
+def test_turns_to_look_at_open_floor_behind_the_camera():
+    b = Brain(12, 8, (6.0, 4.0))
+    b.grid.occ[:] = 0
+    b.grid.scanned[:] = True
+    b.grid.scanned[:, :b.grid.to_cell(5.0, 0)[1]] = False      # unseen floor to the west, robot faces east
+    cmd = b.step(obs(pose=(6.0, 4.0, 0.0)))
+    assert cmd.vx == cmd.vy == 0 and abs(cmd.wz) > 0.5
+
+
+# ---------------------------------------------------------------- localisation
+def test_pose_algebra_round_trip():
+    from brain import compose, inverse
+    p = (1.2, -3.4, 0.7)
+    assert np.allclose(compose(p, inverse(p)), (0, 0, 0)) and np.allclose(compose((0, 0, 0), p), p)
+
+
+def test_scan_matching_cancels_most_of_a_growing_odometry_error():
+    import mujoco
+    import scene
+    import sensors
+    from brain import ScanMatcher, compose
+    L = scene.generate_layout(1000, 'care_home', 2)
+    m, d = scene.load(L)
+    s = sensors.Sensors(m, d, L, 0, False)
+    b = Brain(12, 8, L.start)
+    b.slam = ScanMatcher()
+    n, drift = 240, None
+    for k in range(n):                       # sweep left and right in the corridor while odometry slides away
+        yaw = 0.8 * math.sin(k / 15)
+        scene.set_robot_pose(m, d, 1.0 + 0.3 * k / n, 4.0, yaw)
+        o = s.observe()
+        drift = (0.35 * k / n, 0.25 * k / n, math.radians(4) * k / n)
+        o.pose = compose(drift, (1.0 + 0.3 * k / n, 4.0, yaw))
+        b.step(o)
+    x, y, a = compose(b.slam.corr, o.pose)
+    left = math.dist((x, y), (1.3, 4.0))
+    raw = math.dist(o.pose[:2], (1.3, 4.0))
+    assert left < 0.4 * raw, (left, raw)

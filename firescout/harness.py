@@ -27,6 +27,7 @@ T_MAX = 180.0
 # variant name -> kwargs for eval.run_episode. Add variants here; never edit a variant after it has been reported.
 VARIANTS: dict[str, dict] = {
     'rules': {},   # current rule planner, no model layer
+    'no_slam': {'slam': False},   # ablation: raw wheel + gyro odometry
 }
 
 
@@ -85,13 +86,25 @@ def _one(args):
     return r
 
 
-def run(variant: str, split: str, workers: int = 2, limit: int | None = None) -> None:
+def run(variant: str, split: str, workers: int = 2, limit: int | None = None, modal: bool = False) -> None:
     sp = load_splits()
     todo = floors(split)
     done = {r['seed'] for r in read(variant, split)}
     todo = [(s, p) for s, p in todo if s not in done]
     if limit is not None:
         todo = todo[:limit]
+    if modal:      # same code (hash checked), more machines; offline evaluation only, never the robot's decisions
+        import modal as M
+        fn = M.Function.from_name('firescout-offline', 'harness_floor')
+        jobs = [(variant, s, p, sp['n_casualties_eval'], code_version()) for s, p in todo]
+        with open(path(variant, split), 'a', encoding='utf-8') as fh:
+            for r in fn.map(jobs, order_outputs=False, return_exceptions=True):
+                if isinstance(r, Exception):
+                    print('  FAILED', repr(r)[:300], flush=True)
+                    continue
+                fh.write(json.dumps(r) + '\n')
+        print(f'{variant} on {split}: {len(read(variant, split))}/{len(floors(split) if limit is None else todo)} floors', flush=True)
+        return
     print(f'{variant} on {split}: {len(done)} done, {len(todo)} to run, workers={workers}', flush=True)
     jobs = [(variant, s, p, sp['n_casualties_eval']) for s, p in todo]
     with Pool(workers) as pool, open(path(variant, split), 'a', encoding='utf-8') as fh:
@@ -162,7 +175,8 @@ def report(variant: str, split: str) -> str:
     return (f"{variant} on {split}: {len(rows)} floors, {int(t.sum())} casualties | recall {int(f.sum())}/{int(t.sum())} = "
             f"{rec:.1%} (floor-bootstrap 95% CI {lo:.1%}-{hi:.1%}) | precision {int(f.sum())}/{int(pins)} = "
             f"{f.sum() / max(1, pins):.1%} (Wilson {plo:.1%}-{phi:.1%}) | scanned mean "
-            f"{np.mean([r['scanned_pct'] for r in rows]):.1f}% | t_first median {np.median(tf) if tf else None} "
+            f"{np.mean([r['scanned_pct'] for r in rows]):.1f}% | pose error mean "
+            f"{np.mean([r.get('pose_err_mean_m') or 0 for r in rows]):.2f} m, worst {max(r.get('pose_err_max_m') or 0 for r in rows):.2f} m | t_first median {np.median(tf) if tf else None} "
             f"({len(tf)} floors) | breaches {sum(r['heat_breaches'] for r in rows)} | "
             f"never-clear violations {sum(not r['never_clear'] for r in rows)}")
 
@@ -187,12 +201,13 @@ if __name__ == '__main__':
     sub = ap.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('run'); r.add_argument('variant'); r.add_argument('split')
     r.add_argument('--workers', type=int, default=2); r.add_argument('--limit', type=int)
+    r.add_argument('--modal', action='store_true', help='needs: modal deploy modal_jobs.py')
     p = sub.add_parser('report'); p.add_argument('variant'); p.add_argument('split')
     c = sub.add_parser('compare'); c.add_argument('a'); c.add_argument('b'); c.add_argument('split')
     a = ap.parse_args()
     sys.path.insert(0, HERE)
     if a.cmd == 'run':
-        run(a.variant, a.split, a.workers, a.limit)
+        run(a.variant, a.split, a.workers, a.limit, a.modal)
     elif a.cmd == 'report':
         print(report(a.variant, a.split))
     else:

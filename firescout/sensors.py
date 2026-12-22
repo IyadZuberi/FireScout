@@ -43,6 +43,7 @@ class Observation:
     rgb: np.ndarray | None = None
     breath: float | None = None
     o2_pct: float = 20.9
+    pitch: float = 0.0   # rad, nose up (IMU)
     voices: list = None  # [(bearing rad relative to heading, level dB)] from the 4-mic array
 
     def __post_init__(self):
@@ -146,6 +147,7 @@ class Sensors:
         r.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
         r.scene.flags[mujoco.mjtRndFlag.mjRND_SKYBOX] = 0
         ids, depth = self._ids_and_depth()
+        depth = (depth * (1 + self.rng.normal(0, 0.01, depth.shape))).astype(np.float32)   # assumed 1% range noise
         thermal = self._geom_temps()[ids]
         # surfaces that are not people/objects (walls, floor, furniture) take the local heat field
         surface = np.where(ids >= 0, self.geom_thing[np.clip(ids, 0, None)] < 0, True)
@@ -284,4 +286,5 @@ class Sensors:
             gas_ppm=self._gas(xy), comms=comms, self_temp_c=self.self_temp, battery=self.battery,
             rgb=self._rgb() if self.render_rgb else None,
             breath=self._breath(want_breath_xy) if want_breath_xy is not None else None,
+            pitch=math.asin(float(np.clip(self.d.xmat[self.scout_body][6], -1, 1))) + float(self.rng.normal(0, 0.005)),
             o2_pct=self._o2(xy), voices=self._voices(xy))

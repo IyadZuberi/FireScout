@@ -20,7 +20,7 @@ image = (modal.Image.debian_slim(python_version='3.12')
          .apt_install('libosmesa6', 'libgl1', 'libglib2.0-0')
          .pip_install('mujoco==4.0.0', 'numpy==2.5.4', 'opencv-python-headless==5.0.0.93')  # same pins as requirements.txt; NOT yet run on Modal
          .env({'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa'})
-         .add_local_dir(HERE, '/root/firescout', ignore=['web', '__pycache__', '*.rrd', '*.jsonl', 'assets/audio']))
+         .add_local_dir(HERE, '/root/firescout', ignore=['web', '__pycache__', '*.rrd', '*.jsonl', 'assets/audio', 'runs', '.pytest_cache']))
 app = modal.App('firescout-offline', image=image)
 TRAIN0, HELD_OUT = 1000, 0   # tuning/training never sees the floors used for the reported numbers
 
@@ -31,6 +31,19 @@ def episode(seed: int, params: dict | None = None, weights: list | None = None, 
     sys.path.insert(0, '/root/firescout')
     import eval as E
     return E.run_episode(seed, 180.0, params=params, weights=weights, dataset=dataset)
+
+
+@app.function(cpu=1, memory=1536, timeout=1200, max_containers=40)
+def harness_floor(job) -> dict:
+    """One harness floor. Refuses to run if the deployed code is not the code the caller has."""
+    import json as J
+    import sys
+    sys.path.insert(0, '/root/firescout')
+    import harness as H
+    *args, code = job
+    if H.code_version() != code:
+        raise RuntimeError(f'deployed code {H.code_version()} != local {code}: run modal deploy modal_jobs.py')
+    return J.loads(J.dumps(H._one(tuple(args)), default=float))
 
 
 def _score(rows):

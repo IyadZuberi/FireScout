@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 
 import drive
+from brain import compose
 
 ARENA_W, ARENA_H = 22.0, 16.0     # fits the largest preset (18 m wide, 8 m deep) wherever the robot starts in it
 ANCHOR = (2.0, 8.0)               # where the robot is switched on, in the brain frame
@@ -45,6 +46,7 @@ class Rig:
         self.start = tuple(sensors.layout.start)
         self.scale = 1.0 + float(self.rng.normal(0, self.o.scale_sigma))
         self.bias = math.radians(float(self.rng.normal(0, self.o.yaw_bias_dps_sigma)))
+        self.corr = (0.0, 0.0, 0.0)   # last map correction the brain worked out from its own scans
         self._prev = (drv.travel(), drv.gyro_yaw, float(sensors.d.time))
         self.est = [ANCHOR[0], ANCHOR[1], sensors._yaw()]   # frame axes start aligned with the world axes
 
@@ -56,7 +58,8 @@ class Rig:
         """Current estimate vs truth in metres (diagnostic, never given to the brain)."""
         tx, ty = self.s._robot_xy()
         bx, by = self.to_brain((tx, ty))
-        return math.hypot(self.est[0] - bx, self.est[1] - by)
+        x, y, _ = compose(self.corr, self.est)
+        return math.hypot(x - bx, y - by)
 
     def _integrate(self) -> None:
         travel, gyro, t = self.drive.travel(), self.drive.gyro_yaw, float(self.s.d.time)
@@ -75,8 +78,9 @@ class Rig:
         target = None
         if want_breath_xy is not None:
             # a radar beam is aimed relative to the robot: brain-frame offset -> robot axes -> true world
-            rx, ry = want_breath_xy[0] - self.est[0], want_breath_xy[1] - self.est[1]
-            ce, se = math.cos(-self.est[2]), math.sin(-self.est[2])
+            x, y, yaw = compose(self.corr, self.est)
+            rx, ry = want_breath_xy[0] - x, want_breath_xy[1] - y
+            ce, se = math.cos(-yaw), math.sin(-yaw)
             vx, vy = ce * rx - se * ry, se * rx + ce * ry
             tx, ty = self.s._robot_xy()
             yt = self.s._yaw()
@@ -87,4 +91,5 @@ class Rig:
 
     def command(self, cmd) -> tuple[float, float]:
         """Brain-frame velocity -> (forward, turn) using only the estimated heading, as on a real robot."""
-        return drive.to_body(cmd, self.est[2])
+        self.corr = cmd.corr
+        return drive.to_body(cmd, self.est[2] + self.corr[2])

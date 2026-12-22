@@ -22,6 +22,7 @@ import sensors
 
 CREW_DELAY_S = 150.0   # assumption: BA don + entry-control briefing before a crew enters (stated in results)
 CRAWL_MPS = 0.3        # assumption: crawling wall-following search speed in zero visibility
+CREW_RES = 0.25         # m, grid the crew baseline walks on
 REACH_M = 1.5          # assumption: arm + tool sweep reach from the wall line
 FOUND_M = 1.2          # a pin within this distance of a casualty centre counts as correct
 DT = 0.05
@@ -37,11 +38,11 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
-def true_grid(L: scene.Layout) -> np.ndarray:
-    g = B.Grid(L.width, L.height)
+def true_grid(L: scene.Layout, res: float = B.RES) -> np.ndarray:
+    g = B.Grid(L.width, L.height, res)
     occ = np.zeros((g.rows, g.cols), np.int8)
     for x0, y0, x1, y1 in L.walls:
-        n = int(max(abs(x1 - x0), abs(y1 - y0)) / (B.RES / 4)) + 1
+        n = int(max(abs(x1 - x0), abs(y1 - y0)) / (res / 4)) + 1
         for t in np.linspace(0, 1, n):
             occ[g.to_cell(x0 + t * (x1 - x0), y0 + t * (y1 - y0))] = 1
     return occ
@@ -52,11 +53,11 @@ def baseline_time(L: scene.Layout, crew_delay_s: float = CREW_DELAY_S, speed_mps
     cas = [t.xy for t in L.things if t.kind == 'casualty']
     if not cas:
         return None
-    occ = true_grid(L)
+    occ = true_grid(L, CREW_RES)
     rows, cols = occ.shape
     free = lambda c: 0 <= c[0] < rows and 0 <= c[1] < cols and occ[c] == 0
     dirs = [(0, 1), (-1, 0), (0, -1), (1, 0)]  # E, S, W, N  (clockwise -> index+1 is a right turn)
-    pos = (int(L.start[1] / B.RES), int(L.start[0] / B.RES))
+    pos = (int(L.start[1] / CREW_RES), int(L.start[0] / CREW_RES))
     h = 0
     steps = 0
     seen = set()
@@ -66,9 +67,9 @@ def baseline_time(L: scene.Layout, crew_delay_s: float = CREW_DELAY_S, speed_mps
             nxt = (pos[0] + dirs[h][0], pos[1] + dirs[h][1])
             if free(nxt):
                 pos = nxt
-                xy = ((pos[1] + 0.5) * B.RES, (pos[0] + 0.5) * B.RES)
+                xy = ((pos[1] + 0.5) * CREW_RES, (pos[0] + 0.5) * CREW_RES)
                 if any(math.dist(xy, c) <= REACH_M for c in cas):
-                    return crew_delay_s + steps * B.RES / speed_mps
+                    return crew_delay_s + steps * CREW_RES / speed_mps
                 continue
             touching, h = True, (h - 1) % 4  # wall ahead: turn left so it is on the right
         if (pos, h) in seen:  # searched every wall reachable from the entry
@@ -80,9 +81,9 @@ def baseline_time(L: scene.Layout, crew_delay_s: float = CREW_DELAY_S, speed_mps
             if free(nxt):
                 pos, h = nxt, nh
                 break
-        xy = ((pos[1] + 0.5) * B.RES, (pos[0] + 0.5) * B.RES)
+        xy = ((pos[1] + 0.5) * CREW_RES, (pos[0] + 0.5) * CREW_RES)
         if any(math.dist(xy, c) <= REACH_M for c in cas):
-            return crew_delay_s + steps * B.RES / speed_mps
+            return crew_delay_s + steps * CREW_RES / speed_mps
     return None
 
 
@@ -104,7 +105,7 @@ def outcome(b, c) -> str:
 
 def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, weights: list | None = None,
                 dataset: bool = False, model: str = 'off', preset: str = 'care_home',
-                n_casualties: int | None = None, honest: bool = True) -> dict:
+                n_casualties: int | None = None, honest: bool = True, slam: bool = True) -> dict:
     """One unseen floor. `honest` = drifting odometry, fixed arena, no true pose/size (rig.py); False = hackathon leaks. `params` overrides agent thresholds (tuning sweeps), `weights` sets the person detector,
     `dataset` also returns every warm track's features + ground-truth label (training data for the detector)."""
     old = {k: getattr(B, k) for k in (params or {})}
@@ -113,14 +114,15 @@ def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, wei
             raise ValueError(f'not tunable: {k}')
         setattr(B, k, type(getattr(B, k))(v))
     try:
-        return _episode(seed, t_max, weights, dataset, model, preset, n_casualties, honest)
+        return _episode(seed, t_max, weights, dataset, model, preset, n_casualties, honest, slam)
     finally:
         for k, v in old.items():
             setattr(B, k, v)
 
 
 def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model: str = 'off',
-             preset: str = 'care_home', n_casualties: int | None = None, honest: bool = True) -> dict:
+             preset: str = 'care_home', n_casualties: int | None = None, honest: bool = True,
+             slam: bool = True) -> dict:
     L = scene.generate_layout(seed, preset, n_casualties)
     m, d = scene.load(L)
     s = sensors.Sensors(m, d, L, seed=seed, render_rgb=False)
@@ -128,6 +130,8 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
     rig = RIG.Rig(s, drv, seed) if honest else None
     b = (B.Brain(RIG.ARENA_W, RIG.ARENA_H, RIG.ANCHOR, feedback_path=os.devnull) if honest
          else B.Brain(L.width, L.height, L.start, feedback_path=os.devnull))
+    if honest and slam:
+        b.slam = B.ScanMatcher()
     if weights is not None:
         b.cal.w = np.array(weights, float)
     if model != 'off':   # text-only summary (no camera frame) in this headless eval
@@ -140,6 +144,7 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         cas = [rig.to_brain(c) for c in cas]
     cmd = B.Command(0, 0, 0)
     steps = int(round(DT / m.opt.timestep))
+    err = []
     lat, breaches, t_first, t_found, dist_m, last = [], 0, None, [None] * len(cas), 0.0, s._robot_xy()
     tick0 = time.perf_counter()
     while d.time < t_max:
@@ -147,6 +152,8 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
         cmd = b.step(o)
         lat.append(b.timings['total'])
         rxy = s._robot_xy()
+        if rig is not None:
+            err.append(rig.pose_error())
         dist_m, last = dist_m + math.dist(rxy, last), rxy
         if any(math.dist(rxy, f) < 0.8 for f, _ in s._fires()):
             breaches += 1
@@ -167,7 +174,8 @@ def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model
     false_pins = sum(not any(math.dist(tr.xy, c) <= FOUND_M for c in cas) for tr in pins)
     possible = sum(tr.kind == 'warm' and tr.state in ('verify', 'candidate') and tr.conf >= 0.4
                    for tr in b.tracker.tracks)
-    return dict(seed=seed, preset=preset, honest=honest, pose_err_m=None if rig is None else round(rig.pose_error(), 2),
+    return dict(seed=seed, preset=preset, honest=honest, pose_err_m=None if rig is None else round(err[-1], 2),
+                pose_err_mean_m=round(float(np.mean(err)), 3) if err else None, pose_err_max_m=round(max(err), 2) if err else None,
                 t_first_casualty=t_first, found=found, total_casualties=len(cas),
                 t_found=t_found, outcomes=[outcome(b, c) for c in cas], dist_m=round(dist_m, 1), end_mode=b.mode,
                 false_pins=false_pins, possible=possible, heat_breaches=breaches,

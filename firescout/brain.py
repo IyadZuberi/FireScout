@@ -13,7 +13,8 @@ import numpy as np
 
 import semantic_policy as SP
 
-RES = 0.25
+RES = 0.125               # m: a 1 m doorway keeps 3-4 free cells after the robot radius is taken off
+ROBOT_R = 0.24            # m: hull half-width 0.22 plus a small margin; the radar guard covers the rest
 NO_GO_C = 250.0
 AMBIENT_C = 20.0
 
@@ -27,12 +28,20 @@ class Grid:
         self.rows, self.cols = int(math.ceil(height / res)), int(math.ceil(width / res))
         shape = (self.rows, self.cols)
         self.occ = np.full(shape, -1, np.int8)        # -1 unknown, 0 free, 1 wall
+        self.lo = np.zeros(shape, np.float32)         # occupancy log-odds: one noisy echo no longer builds a wall
+        self.tried = np.zeros(shape, bool)            # looked at from the best reachable spot, still not seen
         self.heat = np.full(shape, AMBIENT_C, np.float32)
         self.gas = np.zeros(shape, np.float32)
         self.scanned = np.zeros(shape, bool)
         self.o2 = np.full(shape, 20.9, np.float32)     # measured O2 % (min seen)
         self.maxz = np.zeros(shape, np.float32)        # highest surface point seen in the cell (depth camera)
         self.topz = np.zeros(shape, np.float32)        # height of a seen object TOP edge (depth jumps behind it)
+
+    def evidence(self, cells, delta: float) -> None:
+        """Add occupancy evidence to cells (index tuple or mask) and refresh their free/wall label."""
+        lo = np.clip(self.lo[cells] + delta, -3.0, 4.0)
+        self.lo[cells] = lo
+        self.occ[cells] = np.where(lo > 0.5, 1, np.where(lo < -0.3, 0, self.occ[cells]))
 
     def to_cell(self, x: float, y: float) -> tuple[int, int]:
         return (min(max(int(y / self.res), 0), self.rows - 1),
@@ -75,10 +84,11 @@ def integrate_ranges(grid: Grid, pose, ranges, max_range: float = 6.0) -> None:
         if not cells:
             continue
         hit = r < max_range - 0.05
-        for c in cells[:-1] if hit else cells:
-            grid.occ[c] = 0
+        free = cells[:-2] if hit else cells          # the cell before an echo is within range noise of it
+        if free:
+            grid.evidence(tuple(np.array(free).T), -0.4)
         if hit:
-            grid.occ[cells[-1]] = 1
+            grid.evidence(cells[-1], 0.9)
 
 
 def cost_map(grid: Grid, no_go_c: float = NO_GO_C) -> np.ndarray:
@@ -86,11 +96,10 @@ def cost_map(grid: Grid, no_go_c: float = NO_GO_C) -> np.ndarray:
     heat_eff = np.maximum(grid.heat, cv2.GaussianBlur(grid.heat, (0, 0), 0.5 / grid.res))
     cost = 1.0 + np.maximum(0.0, (heat_eff - 40.0) / 50.0) + grid.gas / 500.0
     cost = np.where(grid.occ == -1, 1.5 + cost - 1.0, cost)
-    occ = (grid.occ == 1).astype(np.uint8)
-    margin = cv2.dilate(occ, np.ones((5, 5), np.uint8)) > 0
-    cost[margin] += 4.0                                   # prefer the middle of corridors and doorways
-    touching = cv2.dilate(occ, np.ones((3, 3), np.uint8)) > 0
-    cost[touching | (heat_eff > no_go_c)] = np.inf        # robot half-width ~0.2 m: cells next to obstacles forbidden
+    wall_d = cv2.distanceTransform((grid.occ != 1).astype(np.uint8), cv2.DIST_L2, 5) * grid.res
+    cost += 4.0 * np.clip((0.5 - wall_d) / (0.5 - ROBOT_R), 0.0, 1.0)   # prefer the middle of corridors and doorways
+    known = cv2.dilate((grid.occ == 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    cost[(wall_d < ROBOT_R) | (heat_eff > no_go_c) | ~known] = np.inf   # never plan far into unseen space
     return cost.astype(np.float32)
 
 
@@ -99,7 +108,8 @@ def free_escape(cost: np.ndarray, grid: Grid, here) -> None:
     if np.isfinite(cost[here]):
         return
     i, j = here
-    i0, i1, j0, j1 = max(0, i - 2), i + 3, max(0, j - 2), j + 3
+    k = int(0.5 / grid.res)
+    i0, i1, j0, j1 = max(0, i - k), i + k + 1, max(0, j - k), j + k + 1
     blk = cost[i0:i1, j0:j1]
     wall = grid.occ[i0:i1, j0:j1] == 1
     hot = grid.heat[i0:i1, j0:j1] > NO_GO_C
@@ -177,7 +187,7 @@ def rescue_route(cost: np.ndarray, start, targets):
 # ================================================================ perception
 import json
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 HFOV_DEG = 57.0
@@ -234,11 +244,12 @@ def detect_blobs(thermal, depth, pose, hfov_deg: float = HFOV_DEG) -> list[Blob]
                 continue
         else:
             r = float(np.median(dvals))
-        bearing = yaw + math.atan((cx - cent[k][0]) / fx)
+        left = r * (cx - cent[k][0]) / fx              # depth is along the camera axis, not along the ray
+        ahead = r + CAM_FWD
         hm, wm = r * h / fx, r * w / fx
         if kind == 'warm' and (wm > 2.5 or (hm > 1.0 and not (hm <= 2.0 and wm <= 0.9))):
             continue  # wall-sized warm patch: neither a collapsed nor an upright person
-        out.append(Blob(kind, (x + r * math.cos(bearing), y + r * math.sin(bearing)),
+        out.append(Blob(kind, (x + ahead * math.cos(yaw) - left * math.sin(yaw), y + ahead * math.sin(yaw) + left * math.cos(yaw)),
                         peak if kind == 'fire' else float(np.median(temps)),
                         r * w / fx, r * h / fx, (u, v, w, h)))
     return out
@@ -271,7 +282,7 @@ class Track:
 CAM_H, CAM_FWD = 0.33, 0.15  # thermal camera mount on the robot
 
 
-def project_pixels(depth, pose, step: int = 4, hfov_deg: float = HFOV_DEG):
+def project_pixels(depth, pose, step: int = 2, hfov_deg: float = HFOV_DEG, pitch: float = 0.0):
     """Sampled pixels -> world points (x, y, z) using the depth/radar range; returns points + pixel indices."""
     H, W = depth.shape
     fx = (W / 2) / math.tan(math.radians(hfov_deg) / 2)
@@ -279,11 +290,26 @@ def project_pixels(depth, pose, step: int = 4, hfov_deg: float = HFOV_DEG):
     dp = depth[v, u]
     ok = np.isfinite(dp) & (dp > 0.05) & (dp < 6.0)
     v, u, dp = v[ok], u[ok], dp[ok]
-    left, up = (W / 2 - u) / fx * dp, (H / 2 - v) / fx * dp
+    left, up = (W / 2 - u) / fx * dp, ((H / 2 - v) / fx + pitch) * dp
     x, y, yaw = pose
     c, s = math.cos(yaw), math.sin(yaw)
     cx, cy = x + CAM_FWD * c, y + CAM_FWD * s
     return cx + dp * c - left * s, cy + dp * s + left * c, CAM_H + up, (v, u), dp
+
+
+def sees_down_to(X, Y, z: float, depth, pose, pitch: float = 0.0, rng: float = VIEW_RANGE, tol: float = 0.25):
+    """Mask of points (X, Y, z) the camera really has a clear view of: in frame, in range and not behind something."""
+    H, W = depth.shape
+    fx = (W / 2) / math.tan(math.radians(HFOV_DEG) / 2)
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    f = (X - x) * c + (Y - y) * s - CAM_FWD
+    left = -(X - x) * s + (Y - y) * c
+    ff = np.maximum(f, 0.1)
+    u = np.floor(W / 2 - left / ff * fx).astype(int)
+    v = np.floor(H / 2 - ((z - CAM_H) / ff - pitch) * fx).astype(int)
+    ok = (f > 0.1) & (f <= rng) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    return ok & (depth[np.clip(v, 0, H - 1), np.clip(u, 0, W - 1)] >= f - tol)
 
 
 def in_view(pose, xy, hfov_deg: float = HFOV_DEG, rng: float = VIEW_RANGE) -> bool:
@@ -301,7 +327,9 @@ class Tracker:
         self.gate = gate_m
         self._next = 1
 
-    def update(self, blobs: list[Blob], t: float, pose) -> list[Track]:
+    def update(self, blobs: list[Blob], t: float, pose, visible=None) -> list[Track]:
+        """`visible(xy)`: could the camera see a body there now? A person behind a wall is not evidence of absence."""
+        visible = visible or (lambda xy: in_view(pose, xy))
         matched = set()
         for b in blobs:
             best, bd = None, self.gate
@@ -315,22 +343,23 @@ class Tracker:
                 self._next += 1
                 self.tracks.append(best)
             else:
-                best.xy = (0.7 * best.xy[0] + 0.3 * b.xy[0], 0.7 * best.xy[1] + 0.3 * b.xy[1])
+                if best.state != 'pinned':   # a confirmed person stays where two sensors confirmed them
+                    best.xy = (0.7 * best.xy[0] + 0.3 * b.xy[0], 0.7 * best.xy[1] + 0.3 * b.xy[1])
                 best.width_m, best.height_m = max(best.width_m, b.width_m), max(best.height_m, b.height_m)
             best.temps.append(b.temp_c)
             best.hits.append(True)
             matched.add(best.id)
         for tr in self.tracks:
-            if tr.id not in matched and in_view(pose, tr.xy):
+            if tr.id not in matched and visible(tr.xy):
                 tr.hits.append(False)
         keep = []
-        for tr in self.tracks:  # merge duplicates of one body seen from different angles
+        for tr in sorted(self.tracks, key=lambda k: k.state != 'pinned'):  # pinned first; merge duplicates of one body seen from different angles
             dup = next((k for k in keep if k.kind == tr.kind and math.dist(k.xy, tr.xy) < self.gate), None)
             if dup is None:
                 keep.append(tr)
             else:
                 dup.width_m, dup.height_m = max(dup.width_m, tr.width_m), max(dup.height_m, tr.height_m)
-                if tr.state == 'pinned' or (tr.breath or 0) > (dup.breath or 0):
+                if dup.state != 'pinned' and (tr.breath or 0) > (dup.breath or 0):
                     dup.state, dup.breath, dup.conf = tr.state, tr.breath, tr.conf
         self.tracks = keep
         return self.tracks
@@ -396,7 +425,8 @@ VERIFY_TIMEOUT = 15.0
 SELF_TEMP_LIMIT = 60.0
 SPEED = 0.4
 GAIN_R = 3.0              # m: floor one stop can thermally scan (camera useful range 4 m)
-TRAVEL_BIAS = 16.0        # cells (4 m): how much travel is accepted for a bigger payoff
+TRAVEL_BIAS = 4.0 / RES    # cells (4 m): how much travel is accepted for a bigger payoff
+LOOK_AREA = 1.2           # m2 of unseen floor in direct reach that is worth turning the camera to
 SLOW_SPEED = 0.2
 FAST_SPEED = 0.7          # known, scanned, cool route: move fast
 VOICE_MATCH_RAD = 0.35    # mic bearing within this of a warm track = that person is calling
@@ -434,6 +464,67 @@ class Command:
     vy: float
     wz: float
     want_breath_xy: tuple[float, float] | None = None
+    corr: tuple[float, float, float] = (0.0, 0.0, 0.0)   # odometry -> map correction the command was computed with
+
+
+def compose(a, b):
+    """SE(2) product a * b, poses as (x, y, yaw)."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], _wrap(a[2] + b[2])
+
+
+def inverse(a):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return -c * a[0] - s * a[1], s * a[0] - c * a[1], _wrap(-a[2])
+
+
+class ScanMatcher:
+    """Cancels odometry drift: slides the current scan (radar echoes + the depth camera's horizon line) over the
+    robot's own wall map and keeps the small shift that lines up best. No outside reference is used."""
+    MIN_WALL, MIN_POINTS, MIN_SCORE, GAIN = 1.5, 40, 0.35, 0.4
+
+    def __init__(self):
+        self.corr = (0.0, 0.0, 0.0)
+        self.used = 0
+        a = np.radians([-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5])
+        s = np.arange(-3, 4) * 0.03
+        self.cand = np.array([(dx, dy, da) for da in a for dx in s for dy in s])
+        self.cost = 0.02 * (np.hypot(self.cand[:, 0], self.cand[:, 1]) / 0.09 + np.abs(self.cand[:, 2]) / a[-1])
+
+    @staticmethod
+    def points(obs) -> np.ndarray:
+        """Scan in robot axes."""
+        th = np.radians(np.arange(len(obs.ranges)) * 360.0 / len(obs.ranges))
+        k = obs.ranges < 5.5
+        radar = np.stack([obs.ranges[k] * np.cos(th[k]), obs.ranges[k] * np.sin(th[k])], 1)
+        H, W = obs.depth.shape
+        fx = (W / 2) / math.tan(math.radians(HFOV_DEG) / 2)
+        u = np.arange(0, W, 2)
+        z = obs.depth[H // 2, u]
+        ok = np.isfinite(z) & (z > 0.3) & (z < 5.0)
+        return np.concatenate([radar, np.stack([z[ok] + CAM_FWD, (W / 2 - 0.5 - u[ok]) / fx * z[ok]], 1)])
+
+    def update(self, grid: Grid, obs) -> None:
+        pts = self.points(obs)
+        walls = grid.lo >= self.MIN_WALL
+        if len(pts) < self.MIN_POINTS or walls.sum() < 40:
+            return
+        field = cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 0.9)
+        field /= max(1e-6, float(field.max()))
+        x, y, yaw = compose(self.corr, obs.pose)
+        a = yaw + self.cand[:, 2:3]
+        px = x + self.cand[:, :1] + np.cos(a) * pts[:, 0] - np.sin(a) * pts[:, 1]
+        py = y + self.cand[:, 1:2] + np.sin(a) * pts[:, 0] + np.cos(a) * pts[:, 1]
+        hit = cv2.remap(field, (px / grid.res - 0.5).astype(np.float32), (py / grid.res - 0.5).astype(np.float32),
+                        cv2.INTER_LINEAR, borderValue=0).mean(1)
+        score = hit - self.cost
+        k = int(np.argmax(score))
+        still = int(np.argmin(self.cost))
+        if hit[k] < self.MIN_SCORE or score[k] <= score[still] + 0.005:
+            return
+        dx, dy, da = self.cand[k] * self.GAIN
+        self.corr = compose((x + dx, y + dy, _wrap(yaw + da)), inverse(obs.pose))
+        self.used += 1
 
 
 def dijkstra(cost: np.ndarray, start):
@@ -488,6 +579,7 @@ class Brain:
         self.tracker = Tracker()
         self.cal = Calibrator(feedback_path, weights_path=weights_path)
         self.start_cell = self.grid.to_cell(*start_xy)
+        self.slam: ScanMatcher | None = None   # set when the pose comes from drifting odometry
         self.mode = 'EXPLORE'
         self.path: list = []
         self.goal = None
@@ -514,6 +606,7 @@ class Brain:
         self.ic_area = None              # (x0, y0, x1, y1) IC-ordered search area
         self.speed = 0.0
         self.speed_why = ''
+        self._look_yaw = None
         self.guard_stops = 0   # ticks where the proximity guard cut motion (shown in evaluation)
         self.rescue_order: list[Track] = []
         self._last_hear = -99.0
@@ -663,6 +756,10 @@ class Brain:
     # ------------------------------------------------------------ main loop
     def step(self, obs) -> Command:
         t0 = time.perf_counter()
+        if self.slam is not None:
+            if self._ticks % 4 == 3:
+                self.slam.update(self.grid, obs)
+            obs = replace(obs, pose=compose(self.slam.corr, obs.pose))
         self.t = obs.t
         self._ticks += 1
         g = self.grid
@@ -682,7 +779,8 @@ class Brain:
 
         # ---- map
         integrate_ranges(g, obs.pose, obs.ranges)
-        g.occ[here] = 0
+        under = (self._cx - x) ** 2 + (self._cy - y) ** 2 <= 0.2 ** 2
+        g.lo[under], g.occ[under], g.occ[here] = -3.0, 0, 0
         self._xy = (x, y)
         known = int((g.occ != -1).sum())
         if abs(known - self._mv_known) >= 25:   # materially new map: stale model goals can be told apart
@@ -697,14 +795,19 @@ class Brain:
         g.gas[near] = np.maximum(g.gas[near], obs.gas_ppm)
         g.o2[near] = np.minimum(g.o2[near], obs.o2_pct)
         # measured heatmap + occlusion-aware coverage from the thermal pixels themselves
-        px, py, pz, (pv, pu), pd = project_pixels(obs.depth, obs.pose)
+        px, py, pz, (pv, pu), pd = project_pixels(obs.depth, obs.pose, pitch=obs.pitch)
         inside = (px >= 0) & (py >= 0) & (px < g.width) & (py < g.height)
         ci, cj = (py[inside] / RES).astype(int), (px[inside] / RES).astype(int)
         temps = obs.thermal[pv[inside], pu[inside]]
         low = pz[inside] < 1.6
         np.maximum.at(g.heat, (ci[low], cj[low]), temps[low].astype(np.float32))
-        seen = (pz[inside] < 0.6) & (pd[inside] <= VIEW_RANGE)
-        g.scanned[ci[seen], cj[seen]] = True
+        view = lambda z, rng, tol: sees_down_to(self._cx, self._cy, z, obs.depth, obs.pose, obs.pitch, rng, tol)
+        g.scanned |= view(0.15, VIEW_RANGE, 0.25)             # a body lying there would have been in plain view
+        g.evidence(view(0.02, 3.0, 0.15), -0.4)               # floor seen = free
+        block = (pz[inside] > 0.10) & (pz[inside] < 0.5) & (pd[inside] < 3.0)
+        if block.any():
+            cells = np.unique(np.stack([ci[block], cj[block]]), axis=1)
+            g.evidence((cells[0], cells[1]), 0.9)
         zz = pz[inside].astype(np.float32)
         np.maximum.at(g.maxz, (ci, cj), zz)
         above = obs.depth[np.maximum(pv[inside] - 4, 0), pu[inside]]
@@ -714,16 +817,21 @@ class Brain:
 
         # ---- perception -> tracks
         self._model_tick()
-        self.tracker.update([b for b in blobs if b.kind == 'warm'], obs.t, obs.pose)
+        self.tracker.update([b for b in blobs if b.kind == 'warm'], obs.t, obs.pose,
+                            lambda xy: bool(sees_down_to(xy[0], xy[1], 0.2, obs.depth, obs.pose, obs.pitch, tol=0.5)))
         self._hear(obs)
         vt = self.track(self.verify_id) if self.verify_id else None
         if vt is not None and obs.breath is not None:
             vt.breath_n += 1
             vt.breath = (vt.breath or 0.0) + (obs.breath - (vt.breath or 0.0)) / vt.breath_n
         for tr in self.tracker.tracks:
-            if tr.kind != 'warm' or tr.state in ('pinned', 'rejected') or tr.ic is not None:
+            if tr.kind != 'warm' or tr.state == 'pinned' or tr.ic is not None:
                 continue
             tr.conf = self.cal.conf(tr)
+            if tr.state == 'rejected':       # rejected on a partial view: a better view can bring it back
+                if tr.conf < VERIFY_CONF + 0.1:
+                    continue
+                tr.state = 'candidate'
             if len(tr.hits) >= 5 and tr.conf < REJECT_CONF:
                 tr.state = 'rejected'
                 if self.verify_id == tr.id:
@@ -777,6 +885,8 @@ class Brain:
         t3 = time.perf_counter()
         self.timings = {'map': (t1 - t0) * 1e3, 'perceive': (t2 - t1) * 1e3, 'plan': (t3 - t2) * 1e3,
                         'total': (t3 - t0) * 1e3}
+        if self.slam is not None:
+            cmd.corr = self.slam.corr
         return cmd
 
     def tracker_xy(self, cell):
@@ -945,7 +1055,12 @@ class Brain:
             fmask[:-1, :] |= unk[1:, :]
             fmask[:, 1:] |= unk[:, :-1]
             fmask[:, :-1] |= unk[:, 1:]
-            goal_mask = (g.occ == 0) & (fmask | ~g.scanned) & (cost < 6.0) & np.isfinite(dist)                 & (np.hypot(self._cx - x, self._cy - y) > 0.6)
+            away = np.hypot(self._cx - x, self._cy - y)
+            g.tried |= away <= 0.3
+            if self.goal is not None and away[self.goal] <= 0.6:
+                g.tried |= np.hypot(self._cx - self._cx[self.goal], self._cy - self._cy[self.goal]) <= 0.4
+            goal_mask = ((g.occ == 0) & (fmask | ~g.scanned) & ~g.tried & (cost < 6.0) & np.isfinite(dist)
+                         & (away > 0.6))
             if self.ic_area is not None:
                 ax0, ay0, ax1, ay1 = self.ic_area
                 in_area = (self._cx >= ax0) & (self._cx <= ax1) & (self._cy >= ay0) & (self._cy <= ay1)
@@ -965,11 +1080,16 @@ class Brain:
                 else:  # the frontier moved or became unreachable/no-go while the model was thinking
                     self.sem_goal, self.sem_source = None, 'rules'
                     self._fallback('target_invalid')
+            if model_target is None and hint is None and self.ic_area is None:
+                turn = self._look(obs)
+                if turn is not None:
+                    self.mode, self._no_target = 'EXPLORE', 0
+                    return Command(0.0, 0.0, turn)
             if model_target is not None:
                 target = model_target
             elif hint is not None and goal_mask.any():
                 ang = np.arctan2(self._cy - hint[1], self._cx - hint[0])
-                score = np.where(goal_mask, dist + 8.0 * (1 - np.cos(ang - hint[2])), np.inf)
+                score = np.where(goal_mask, dist + 2.0 / RES * (1 - np.cos(ang - hint[2])), np.inf)
                 target = tuple(int(v) for v in np.unravel_index(np.argmin(score), dist.shape))
             elif self.goal is not None and goal_mask[self.goal]:
                 target = self.goal
@@ -1152,11 +1272,41 @@ class Brain:
         self._sem_rows = opts
         m.submit(summary, img, self.map_version, self.t, {k: tuple(v['xy']) for k, v in opts.items()})
 
+    def _look(self, obs) -> float | None:
+        """Turn on the spot when a good patch of floor is in direct reach but outside the 57 deg camera view
+        (rooms passed on the way, the area behind the door). Returns a turn rate, or None to drive on."""
+        x, y, yaw = obs.pose
+        g = self.grid
+        dx, dy = self._cx - x, self._cy - y
+        r = np.hypot(dx, dy)
+        if self._look_yaw is None and self._ticks % 5 == 1:
+            todo = (r > 0.5) & (r < 3.5) & ~g.scanned & ~g.tried & (g.occ == 0)
+            rel = _wrap(np.arctan2(dy[todo], dx[todo]) - yaw)
+            ray = np.round(rel / math.radians(10)).astype(int) % 36
+            rng = np.minimum(obs.ranges, np.minimum(np.roll(obs.ranges, 1), np.roll(obs.ranges, -1)))
+            rel = rel[r[todo] < rng[ray]]
+            best = 0.0
+            for h in np.radians(np.arange(-180, 180, 20)):
+                area = float((np.abs(_wrap(rel - h)) < math.radians(HFOV_DEG) * 0.4).sum()) * RES * RES
+                if area >= LOOK_AREA and area - 0.3 * abs(h) > best:
+                    best, self._look_yaw = area - 0.3 * abs(h), _wrap(yaw + h)
+        if self._look_yaw is None:
+            return None
+        err = _wrap(self._look_yaw - yaw)
+        if abs(err) > 0.12:
+            return float(np.clip(2.5 * err, -1.5, 1.5))
+        g.tried |= (r < 3.5) & (np.abs(_wrap(np.arctan2(dy, dx) - yaw)) < math.radians(HFOV_DEG) * 0.4) & (g.occ == 0) & ~g.scanned
+        self._look_yaw = None
+        return None
+
     def _best_frontier(self, goal_mask, dist):
         """Fast human search: the frontier whose arrival thermally scans the most new floor per cell of travel
         (information gain / cost). Silent people cannot be heard, so thermal coverage is what finds them."""
         g = self.grid
-        unscanned = ((~g.scanned) & (g.occ != 1)).astype(np.float32)
+        reach = (g.occ == 0).astype(np.uint8)
+        for _ in range(int(0.75 / RES)):               # unseen space counts only where it is not behind a known wall
+            reach = cv2.dilate(reach, np.ones((3, 3), np.uint8)) * (g.occ != 1)
+        unscanned = ((~g.scanned) & (reach > 0)).astype(np.float32)
         k = 2 * int(GAIN_R / RES) + 1
         gain = cv2.boxFilter(unscanned, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
         score = np.where(goal_mask, gain / (dist + TRAVEL_BIAS), -np.inf)
@@ -1173,20 +1323,22 @@ class Brain:
 
     def grid_los(self, a, b) -> bool:
         """No known wall cell between a and b on the robot's own map."""
-        return all(self.grid.occ[c] != 1 for c in _line(a, b)[1:-1] if self.grid.inside(*c))
+        line = _line(a, b)
+        body = int(0.6 / RES)      # the last cells are the person, who also reflects radar
+        return all(self.grid.occ[c] != 1 for c in line[1:max(1, len(line) - body)] if self.grid.inside(*c))
 
     def _near(self, xy, dist, avoid=None):
         """Reachable free cell 1-2 m from xy with line of sight to it (for a second look), >1.2 m from `avoid`."""
         if dist is None:
             return None
         d = np.hypot(self._cx - xy[0], self._cy - xy[1])
-        ok = (d >= 1.0) & (d <= 2.0) & np.isfinite(dist)
+        ok = (d >= 1.0) & (d <= 2.3) & np.isfinite(dist)
         if avoid is not None:
             ok &= np.hypot(self._cx - avoid[0], self._cy - avoid[1]) > 1.2
         cand = np.where(ok, dist, np.inf)
         tgt = self.grid.to_cell(*xy)
-        order = np.argsort(cand, axis=None)[:80]
-        for flat in order:
+        order = np.argsort(cand, axis=None)[:240]
+        for flat in order[::3]:
             c = tuple(int(v) for v in np.unravel_index(flat, cand.shape))
             if not np.isfinite(cand[c]):
                 return None
@@ -1195,20 +1347,20 @@ class Brain:
         return None
 
     def _guard(self, cmd: Command, obs) -> Command:
-        """Reactive proximity stop (radar ring, every tick): never drive into anything closer than 0.45 m from the
-        robot centre (hull half-length 0.23 m); push gently away inside 0.32 m. Overrides any plan or IC order."""
+        """Reactive proximity stop (radar ring, every tick): never drive into anything closer than 0.36 m from the
+        robot centre (hull half-length 0.22 m); push gently away inside 0.28 m. Overrides any plan or IC order."""
         v = np.array([cmd.vx, cmd.vy], float)
         ang = obs.pose[2] + np.radians(np.arange(len(obs.ranges)) * 360.0 / len(obs.ranges))
         dirs = np.stack([np.cos(ang), np.sin(ang)], 1)
         hit = False
         for d, r in zip(dirs, obs.ranges):
-            if r >= 0.45:
+            if r >= 0.36:
                 continue
             into = float(v @ d)
             if into > 0:
                 v -= into * d
                 hit = True
-            if r < 0.32:
+            if r < 0.28:
                 v -= 0.12 * d
         if hit:
             self.guard_stops += 1
@@ -1217,7 +1369,7 @@ class Brain:
     def _pick_speed(self, x, y) -> tuple[float, str]:
         """Fast where the next 3 m are mapped, scanned and cool; slow near heat or a casualty; normal otherwise."""
         g = self.grid
-        ahead = self.path[:12]
+        ahead = self.path[:int(3.0 / RES)]
         heat = max((float(g.heat[c]) for c in ahead), default=AMBIENT_C)
         near_person = any(t.kind == 'warm' and t.state in ('pinned', 'verify') and math.dist(t.xy, (x, y)) < 1.5
                           for t in self.tracker.tracks)

@@ -158,7 +158,11 @@ def _furnish(rng, rooms, doors, has_assets, kinds) -> tuple[list[Prop], list[tup
             add('desk', cx, far, math.pi / 2, 0.4, 0.9)
             add('chair', cx, far + (-0.75 if top else 0.75), math.pi / 2 * (-1 if top else 1))
             add('cabinet', x1 - 0.3, (far + near) / 2, 0.0, 0.2, 0.41)
-    add('extinguisher', 2.2, CORRIDOR[1] - 0.15, 0.0, 0.07, 0.09)
+    ex = 2.2      # wall-mounted beside a door, never standing in the doorway
+    for (x0, y0, x1, y1), door_x in zip(rooms, doors):
+        if y0 >= CORRIDOR[1] - 1e-6 and abs(door_x - ex) < DOOR_W / 2 + 0.2:
+            ex = door_x + DOOR_W / 2 + 0.2
+    add('extinguisher', ex, CORRIDOR[1] - 0.15, 0.0, 0.07, 0.09)
     return props, foot
 
 
