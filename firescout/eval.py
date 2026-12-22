@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
 from multiprocessing import Pool
 
@@ -14,6 +15,7 @@ import mujoco
 import numpy as np
 
 import brain as B
+import rig as RIG
 import scene
 import sensors
 
@@ -87,25 +89,46 @@ TUNABLE = ('VERIFY_CONF', 'REJECT_CONF', 'PIN_CONF', 'BREATH_SAMPLES', 'BREATH_R
 
 
 def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, weights: list | None = None,
-                dataset: bool = False) -> dict:
-    """One unseen floor. `params` overrides agent thresholds (tuning sweeps), `weights` sets the person detector,
+                dataset: bool = False, model: str = 'off', preset: str = 'care_home',
+                n_casualties: int | None = None, honest: bool = True) -> dict:
+    """One unseen floor. `honest` = drifting odometry, fixed arena, no true pose/size (rig.py); False = hackathon leaks. `params` overrides agent thresholds (tuning sweeps), `weights` sets the person detector,
     `dataset` also returns every warm track's features + ground-truth label (training data for the detector)."""
+    old = {k: getattr(B, k) for k in (params or {})}
     for k, v in (params or {}).items():
         if k not in TUNABLE:
             raise ValueError(f'not tunable: {k}')
         setattr(B, k, type(getattr(B, k))(v))
-    L = scene.generate_layout(seed)
+    try:
+        return _episode(seed, t_max, weights, dataset, model, preset, n_casualties, honest)
+    finally:
+        for k, v in old.items():
+            setattr(B, k, v)
+
+
+def _episode(seed: int, t_max: float, weights: list | None, dataset: bool, model: str = 'off',
+             preset: str = 'care_home', n_casualties: int | None = None, honest: bool = True) -> dict:
+    L = scene.generate_layout(seed, preset, n_casualties)
     m, d = scene.load(L)
     s = sensors.Sensors(m, d, L, seed=seed, render_rgb=False)
-    b = B.Brain(L.width, L.height, L.start, feedback_path='nul')
+    rig = RIG.Rig(s, seed) if honest else None
+    b = (B.Brain(RIG.ARENA_W, RIG.ARENA_H, RIG.ANCHOR, feedback_path=os.devnull) if honest
+         else B.Brain(L.width, L.height, L.start, feedback_path=os.devnull))
     if weights is not None:
         b.cal.w = np.array(weights, float)
+    if model != 'off':   # text-only summary (no camera frame) in this headless eval
+        import model_client
+        b.model = model_client.make_client(model, b.sem_cfg)
+        while getattr(b.model, '_loading', False):
+            time.sleep(0.5)
     cas = [t.xy for t in L.things if t.kind == 'casualty']
+    if honest:   # score in the brain's own frame: odometry drift then shows up as pin error, as it would for real
+        cas = [rig.to_brain(c) for c in cas]
     cmd = B.Command(0, 0, 0)
     steps = int(round(DT / m.opt.timestep))
     lat, breaches, t_first = [], 0, None
+    tick0 = time.perf_counter()
     while d.time < t_max:
-        o = s.observe(cmd.want_breath_xy)
+        o = rig.observe(cmd.want_breath_xy) if honest else s.observe(cmd.want_breath_xy)
         cmd = b.step(o)
         lat.append(b.timings['total'])
         rxy = s._robot_xy()
@@ -114,21 +137,27 @@ def run_episode(seed: int, t_max: float = 180.0, params: dict | None = None, wei
         if t_first is None and any(tr.state == 'pinned' and any(math.dist(tr.xy, c) <= FOUND_M for c in cas)
                                    for tr in b.tracker.tracks):
             t_first = round(d.time, 1)
-        d.ctrl[:] = [cmd.vx, cmd.vy, cmd.wz]
+        d.ctrl[:] = rig.command(cmd) if honest else [cmd.vx, cmd.vy, cmd.wz]
         for _ in range(steps):
             mujoco.mj_step(m, d)
+        if model == 'local':   # real model latency is wall-clock: pace the sim to real time or goals would always be stale
+            time.sleep(max(0.0, DT - (time.perf_counter() - tick0)))
+        tick0 = time.perf_counter()
     pins = [tr for tr in b.tracker.tracks if tr.state == 'pinned']
     found = sum(any(math.dist(tr.xy, c) <= FOUND_M for tr in pins) for c in cas)
     false_pins = sum(not any(math.dist(tr.xy, c) <= FOUND_M for c in cas) for tr in pins)
     possible = sum(tr.kind == 'warm' and tr.state in ('verify', 'candidate') and tr.conf >= 0.4
                    for tr in b.tracker.tracks)
-    return dict(seed=seed, t_first_casualty=t_first, found=found, total_casualties=len(cas),
+    return dict(seed=seed, preset=preset, honest=honest, pose_err_m=None if rig is None else round(rig.pose_error(), 2),
+                t_first_casualty=t_first, found=found, total_casualties=len(cas),
                 false_pins=false_pins, possible=possible, heat_breaches=breaches,
                 scanned_pct=round(100 * (b.grid.scanned & (b.grid.occ == 0)).sum() / max(1, (b.grid.occ == 0).sum()), 1),
                 loop_ms_p50=round(float(np.percentile(lat, 50)), 1), loop_ms_p95=round(float(np.percentile(lat, 95)), 1),
                 baseline_t=(lambda bt: None if bt is None else round(bt, 1))(baseline_time(L)),
                 never_clear=not any('clear' in str(c).lower() for c in b.cards),
                 guard_stops=b.guard_stops,
+                model_calls=getattr(b.model, 'calls', 0), model_goals=sum(c.rule.endswith('-goal') for c in b.cards if c.kind == 'MODEL'),
+                fallbacks=b.fallbacks,
                 rows=[{'f': B.Calibrator.features(tr).round(4).tolist(),
                        'y': int(any(math.dist(tr.xy, c) <= FOUND_M for c in cas))}
                       for tr in b.tracker.tracks if tr.kind == 'warm' and len(tr.hits) >= 3] if dataset else None)

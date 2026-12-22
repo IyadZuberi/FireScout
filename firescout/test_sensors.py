@@ -111,3 +111,38 @@ def test_voice_heard_with_relative_bearing():
     assert all(abs(b) < 0.5 for b, db in heard) and all(db > 30 for b, db in heard)
     L.things[1].responsive = False
     assert not any(s.observe().voices for k in range(5))
+
+
+def test_evacuated_person_no_longer_calls():
+    L, m, d, s = setup()
+    face(m, d, (6.0, 6.5), 2.0, -math.pi / 2)
+    d.time = 4.7                      # (t + 2.3*i) % 7 < 2 for casualty i=1: it is shouting now
+    assert s._voices(s._robot_xy()), 'baseline: the awake casualty is heard'
+    s._thing_xy = lambda i: (-3.0, -3.0) if L.things[i].kind == 'casualty' else (0.0, 0.0)  # walked out, parked outside
+    assert s._voices(s._robot_xy()) == []
+
+
+def test_los_zero_distance_does_not_crash():
+    L, m, d, s = setup()
+    assert s._los((1.0, 4.0), (1.0, 4.0)) is True
+
+
+def test_breath_amplitude_falls_with_range():
+    L, m, d, s = setup()
+    tgt = (6.0, 6.5)
+    face(m, d, tgt, 1.0, -math.pi / 2)
+    near = np.mean([s._breath(tgt) for _ in range(30)])
+    face(m, d, tgt, 2.8, -math.pi / 2)
+    far = np.mean([s._breath(tgt) for _ in range(30)])
+    assert near > far > 0.5          # weaker with range but still above the pin threshold at the 3 m limit
+
+
+def test_radio_range_shorter_behind_a_wall():
+    OUT = OUTER + [(5.0, 0, 5.0, 8)]      # full-height wall between the entry and the east half
+    L = open_layout()
+    L = Layout(12, 8, OUT, L.things, (1.0, 4.0), 0)
+    m, d = load(L)
+    s = Sensors(m, d, L, seed=0)
+    d.qpos[0:3] = [8.5 - 1.0, -2.0, 0.0]  # 8.5 m from start: inside 9 m in the open, behind a wall here
+    mujoco.mj_forward(m, d)
+    assert s.observe().comms is False

@@ -1,0 +1,17 @@
+{
+  "enabled": false,
+  "model": "Qwen/Qwen3-VL-2B-Instruct",
+  "fallback_model": "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+  "timeout_s": 10.0,
+  "max_goal_age_s": 8.0,
+  "max_version_drift": 3,
+  "submit_every_ticks": 20,
+  "max_hold_s": 10.0,
+  "max_options": 4,
+  "whitelist": [
+    "verify_track",
+    "explore_frontier",
+    "hold"
+  ],
+  "defer_s": 2.0
+}

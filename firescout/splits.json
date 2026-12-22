@@ -1,0 +1,14 @@
+{
+  "_note": "FROZEN before any v2 result was produced. Do not edit after the first reported number. Seeds 0-29 and 200-215 were inspected during hackathon development and are BURNED: never use them for a reported number.",
+  "frozen_on": "2026-12-15",
+  "burned_seeds": [[0, 29], [200, 215]],
+  "n_casualties_eval": 2,
+  "tune": {"seeds": [1000, 1199], "presets": ["care_home", "flat"]},
+  "test_in_distribution": {"seeds": [5000, 5199], "presets": ["care_home", "flat"]},
+  "test_unseen_preset": {"seeds": [6000, 6199], "presets": ["office", "care_home_large"]},
+  "rules": [
+    "Tune thresholds and train any model ONLY on tune.",
+    "Report test_in_distribution and test_unseen_preset separately, once per final variant.",
+    "Presets alternate by seed parity: even seed -> first preset, odd seed -> second."
+  ]
+}

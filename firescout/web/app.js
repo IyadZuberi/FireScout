@@ -268,6 +268,16 @@ export function buildRobot(withLabels = false) {
 
 // ------------------------------------------------------------------ world (rebuilt per scenario)
 let fogPlane = null, radarLines = null, radarHits = null;
+// exploration reveal: walls, furniture and people exist in the sim but are only DRAWN once the robot's own map has seen them
+const fogged = [];            // {o: Object3D, pts: () => [[x, y], ...]}
+let fogPix = null, fogW = 0, fogH = 0, revealAll = false, worldW = 1, worldH = 1;
+function explored(x, y) {
+  if (revealAll || !fogPix) return true;
+  const i = Math.min(fogW - 1, Math.max(0, Math.floor(x / worldW * fogW))), j = Math.min(fogH - 1, Math.max(0, fogH - 1 - Math.floor(y / worldH * fogH)));
+  return fogPix[(j * fogW + i) * 4 + 3] < 40;
+}
+window.FSDebug = () => ({ n: fogged.length, hidden: fogged.filter((f) => !f.o.visible).length, pix: !!fogPix, w: fogW, h: fogH, revealAll });
+function applyFog() { for (const f of fogged) f.o.visible = f.pts().some(([x, y]) => explored(x, y)); }
 let world = null, SC = null, robot = null, fires = {}, thingMeshes = {}, smokeLayer = null, mapTexPlane = null;
 const dyn = new THREE.Group(); scene.add(dyn);   // routes, markers: rebuilt from state
 let showSmoke = true, view = 'over';
@@ -279,6 +289,7 @@ async function buildWorld(sc) {
   world = new THREE.Group(); scene.add(world);
   fires = {}; thingMeshes = {};
   const W = sc.width, H = sc.height;
+  worldW = W; worldH = H;
   const floorTex = vinylTexture(); floorTex.repeat.set(W / 1.2, H / 1.2);
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(W + 0.4, H + 0.4),
     new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.75, metalness: 0.05 }));
@@ -297,6 +308,8 @@ async function buildWorld(sc) {
     w.castShadow = w.receiveShadow = true; world.add(w);
     const s = new THREE.Mesh(new THREE.BoxGeometry(len + sc.wall_t + 0.01, sc.wall_t + 0.012, 0.1), skirt);
     s.position.set(w.position.x, w.position.y, 0.05); s.rotation.z = w.rotation.z; world.add(s);
+    const wp = () => [[x0, y0], [x1, y1], [(x0 + x1) / 2, (y0 + y1) / 2], [(3 * x0 + x1) / 4, (3 * y0 + y1) / 4], [(x0 + 3 * x1) / 4, (y0 + 3 * y1) / 4]];
+    for (const o of [w, cap, s]) fogged.push({ o, pts: wp });
   }
   // robot-built map painted on the floor (toggle "Robot map")
   mapTexPlane = new THREE.Mesh(new THREE.PlaneGeometry(W, H),
@@ -308,7 +321,7 @@ async function buildWorld(sc) {
       const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color(...p.rgb), roughness: 0.6, metalness: 0.1 });
       m.traverse((c) => { if (c.isMesh) { c.material = mat; c.castShadow = c.receiveShadow = true; } });
       m.scale.set(...p.scale); m.position.set(p.xy[0], p.xy[1], p.z); m.rotation.z = p.yaw;
-      world.add(m);
+      world.add(m); fogged.push({ o: m, pts: () => [p.xy] });
     });
   }
   for (const t of sc.things) await addThing(t);
@@ -415,6 +428,7 @@ async function addThing(t) {
   }
   thingMeshes[t.i] = g;
   world.add(g);
+  if (t.kind !== 'fire' && t.kind !== 'spare') fogged.push({ o: g, pts: () => [[g.position.x, g.position.y]] });
 }
 
 // ------------------------------------------------------------------ routes + markers from state
@@ -429,7 +443,8 @@ function tube(pts, color, r, z, opacity = 1) {
   geo.setDrawRange(0, 0);
   return m;
 }
-let lastRoutes = '', crewArrows = [], pings = [];
+let lastRoutes = '', crewArrows = [], flowDots = [], pings = [];
+const CALM = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const seenTracks = new Set();
 function ping(x, y, color) {   // expanding ring when something new is found
   const m = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.28, 48), new THREE.MeshBasicMaterial({ color, transparent: true, toneMapped: false }));
@@ -441,8 +456,14 @@ function updateDynamic(st, t, dt) {
   if (key !== lastRoutes) {
     lastRoutes = key;
     for (const c of [...dyn.children]) { dyn.remove(c); c.geometry?.dispose?.(); }
-    crewArrows = [];
+    crewArrows = []; flowDots = [];
     const p = tube(st.path, COL.robot, 0.022, 0.06); if (p) dyn.add(p);
+    if (p && !CALM) {   // dots travelling along the robot's planned path: direction and pace of its next move
+      for (let k = 0; k < 5; k++) {
+        const d = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), new THREE.MeshBasicMaterial({ color: 0xeaffff, toneMapped: false }));
+        d.userData = { curve: p.userData.curve, off: k / 5 }; dyn.add(d); flowDots.push(d);
+      }
+    }
     const e = tube(st.exit, COL.exit, 0.014, 0.035, 0.45); if (e) dyn.add(e);
     const c = tube(st.crew, COL.crew, 0.05, 0.09);
     if (c) {
@@ -488,6 +509,7 @@ function updateDynamic(st, t, dt) {
     if (u.total && u.grow < 1) { u.grow = Math.min(1, u.grow + dt / 0.6); c.geometry.setDrawRange(0, Math.floor(u.total * (1 - (1 - u.grow) ** 3) / 3) * 3); }
     if (u.pulse) c.scale.setScalar(1 + 0.35 * Math.sin(t * 6));
   }
+  for (const d of flowDots) { const uu = (d.userData.off + t * 0.22) % 1; d.position.copy(d.userData.curve.getPointAt(uu)); d.position.z = 0.1; }
   for (const a of crewArrows) {
     const uu = (a.userData.off + t * 0.08) % 1, c = a.userData.curve;
     a.position.copy(c.getPointAt(uu));
@@ -522,6 +544,9 @@ function fitOverview() {
 }
 function setView(v) {
   view = v;
+  $('#stage').classList.toggle('cmp', v === 'compare');
+  window.FSCompare?.show(v === 'compare');
+  if (v === 'compare') { document.querySelectorAll('.viewbar [data-v]').forEach((b) => b.classList.toggle('on', b.dataset.v === v)); controls.enabled = false; return; }
   document.querySelectorAll('.viewbar [data-v]').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
   controls.enabled = v === 'over';
   renderer.toneMappingExposure = v === 'eye' ? 0.8 : 1.05;
@@ -549,12 +574,16 @@ const MODE_TXT = { EXPLORE: ['Searching', 'ok'], VERIFY: ['Checking a person', '
 const KIND_TXT = { PIN: ['Confirmed a person', 'person'], VERIFY: ['Second look', 'person'], POSSIBLE: ['Possible person', 'person'],
   PRIORITY: ['Rescue priority', 'person'], REJECT: ['Not a person', ''], REPLAN: ['New route', 'fire'], RETREAT: ['Retreat', 'fire'],
   HEAR: ['Heard a voice', 'voice'], SAY: ['Spoke to a person', 'voice'], IC: ['IC order', 'ic'], COMMS: ['Radio', 'fire'],
-  HOLD: ['Holding', ''], LEARN: ['Learned from IC', 'ic'] };
+  HOLD: ['Holding', ''], MODEL: ['Local model', 'ic'], LEARN: ['Learned from IC', 'ic'] };
 let lastCards = '', lastMsg = '', ackTimer = 0, lastPeople = '';
 
+let linked = null, wasLost = false, lostQueued = 0;
 function updatePanels(st) {
   $('#h-clock').textContent = fmt(st.t);
   if (!st.obs) return;
+  if (st.obs.comms) { linked = st; if (wasLost) { wasLost = false; ack(`Radio back: ${lostQueued} findings uploaded to the IC screen`); } }
+  else { wasLost = true; lostQueued = st.obs.queued; }
+  const sv = st.obs.comms ? st : (linked || st);   // the IC screen only knows what the robot last uploaded
   const cin = st.metrics.crew_in;
   $('#h-crew').textContent = cin > 0 ? `in ${cin}s` : 'committed';
   const [mt, mc] = MODE_TXT[st.mode] || [st.mode, 'ok'];
@@ -564,10 +593,11 @@ function updatePanels(st) {
   radio.className = 'pill ' + (st.obs.comms ? 'ok' : 'bad');
   $('#stage').classList.toggle('lost', !st.obs.comms);
   $('#lost').hidden = st.obs.comms;
-  if (!st.obs.comms) $('#lost-t').textContent = `Robot keeps searching on its own. ${st.obs.queued} findings queued; screen shows its last upload.`;
+  $('.col.left').classList.toggle('stale', !st.obs.comms);
+  if (!st.obs.comms) $('#lost-t').textContent = `People list, decision log and map are frozen at the last upload (${fmt(sv.t)}). The robot keeps searching on its own; ${st.obs.queued} findings are queued and upload when the link returns.`;
 
   // people (left)
-  const cas = (st.tracks || []).slice().sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99) || (a.prio === 'P?') - (b.prio === 'P?'));
+  const cas = (sv.tracks || []).slice().sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99) || (a.prio === 'P?') - (b.prio === 'P?'));
   $('#p-count').textContent = cas.length;
   const peopleHtml = cas.length ? cas.map((c) => {
     const badge = c.prio === 'EVAC' ? 'Walking out' : c.state === 'pinned' ? c.prio : 'Possible';
@@ -600,7 +630,10 @@ function updatePanels(st) {
   // decide
   const [now, why] = st.now || ['', ''];
   $('#d-now').textContent = now; $('#d-why').textContent = why ? `because ${why}` : '';
-  const cards = st.cards || [];
+  const ml = st.model || {};
+  $('#d-ai').textContent = ml.loading ? 'Local AI planner: loading the model onto the GPU (about 15 s); rules are driving meanwhile' : !ml.on ? 'Local AI planner: off (rules only)' :
+    `Local AI planner: ${ml.on === 'fake' ? 'TEST DOUBLE (no real model)' : 'Qwen3-VL-2B on this laptop'} · ${ml.source === 'rules' ? 'idle, rules driving' : 'its choice is driving'} · last answer ${ml.ms} ms · rules took over ${ml.fallbacks}×`;
+  const cards = sv.cards || [];
   if (cards.join('|') !== lastCards) {
     const old = new Set(lastCards.split('|'));
     lastCards = cards.join('|');
@@ -688,6 +721,7 @@ $('#b-test').onclick = () => { drawer.hidden = !drawer.hidden; $('#b-test').clas
 $('#drawer-x').onclick = () => { drawer.hidden = true; $('#b-test').classList.remove('on'); };
 let showFloorMap = false, armFire = false;
 $('#t-smoke').onclick = (e) => { showSmoke = !showSmoke; e.currentTarget.classList.toggle('on', showSmoke); };
+$('#t-reveal').onclick = (e) => { revealAll = !revealAll; e.currentTarget.classList.toggle('on', revealAll); if (fogPlane) fogPlane.visible = !revealAll; applyFog(); };
 $('#t-floor').onclick = (e) => { showFloorMap = !showFloorMap; e.currentTarget.classList.toggle('on', showFloorMap); if (mapTexPlane) mapTexPlane.visible = showFloorMap; };
 $('#t-fire-click').onclick = () => { armFire = true; $('#clickhint').hidden = false; setView('over'); };
 const ray = new THREE.Raycaster(), floorPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
@@ -776,9 +810,11 @@ es.onmessage = async (e) => {
     version = st.version;
     const sc = await (await fetch('/api/scene')).json();
     await buildWorld(sc);
+    window.FSCompare?.setScene(sc);
   }
   ST = st;
   updatePanels(st);
+  window.FSCompare?.update(st);
   for (const ev of st.events || []) play(ev);
 };
 
@@ -858,22 +894,16 @@ frame();
 // unexplored fog texture: refreshed from the robot's own scanned-area map
 const fogImg = new Image();
 fogImg.onload = fogImg.onerror = () => {
-  if (fogImg.naturalWidth && fogPlane) {
+  const lostLink = ST && ST.obs && !ST.obs.comms;   // the IC map does not update without the radio
+  if (fogImg.naturalWidth && fogPlane && !lostLink) {
+    const cv = document.createElement('canvas'); cv.width = fogW = fogImg.naturalWidth; cv.height = fogH = fogImg.naturalHeight;
+    const cx = cv.getContext('2d', { willReadFrequently: true }); cx.drawImage(fogImg, 0, 0); fogPix = cx.getImageData(0, 0, fogW, fogH).data; applyFog();
     const t = new THREE.Texture(fogImg); t.needsUpdate = true; t.magFilter = THREE.LinearFilter; t.colorSpace = THREE.SRGBColorSpace;
     fogPlane.material.map?.dispose(); fogPlane.material.map = t; fogPlane.material.needsUpdate = true;
   }
-  setTimeout(() => { fogImg.src = `/feed/fog.png?${Date.now()}`; }, 700);
+  setTimeout(() => { fogImg.src = `/feed/fog.png?${Date.now()}`; }, 300);
 };
 fogImg.src = '/feed/fog.png';
 
-// VLA advisory: a vision-language model describes the current frame for the IC. It never feeds the robot's decisions.
-$('#b-vla').onclick = async () => {
-  const out = $('#vla-out'), btn = $('#b-vla');
-  const feed = feedName === 'map' ? 'thermal' : feedName;
-  btn.disabled = true; out.hidden = false; out.textContent = 'Asking the AI about the ' + feed + ' camera...';
-  try {
-    const r = await (await fetch('/api/vla', { method: 'POST', body: JSON.stringify({ feed }) })).json();
-    out.innerHTML = `<b>AI advisory${r.model ? ' · ' + esc(r.model) + ' · ' + r.ms + ' ms' : ''} · not used by the robot</b>${esc(r.text)}`;
-  } catch { out.textContent = 'AI advisory unavailable (no connection).'; }
-  btn.disabled = false;
-};
+try { if (!localStorage.getItem('fs-intro')) $('#intro').hidden = false; } catch { $('#intro').hidden = false; }
+$('#intro-x').onclick = () => { $('#intro').hidden = true; try { localStorage.setItem('fs-intro', '1'); } catch { /* private window */ } };

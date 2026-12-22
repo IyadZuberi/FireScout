@@ -1,6 +1,7 @@
-mujoco>=3.2
-numpy
-opencv-python
-rerun-sdk>=0.42
-pytest
-pillow  # build-time only: humans.py
+# pinned to the versions the 82 tests were run with (Python 3.12.7, Windows 11)
+mujoco==4.0.0
+numpy==2.5.4
+opencv-python-headless==5.0.0.93
+rerun-sdk==0.42.0
+pytest==9.1.1
+pillow==13.0.0  # build-time only: humans.py

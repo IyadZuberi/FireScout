@@ -400,3 +400,21 @@ def test_unanswered_evacuation_goes_back_to_p1():
     assert tr.instruct == 'NO_RESPONSE' and b.priority(tr)[0] == 'P1'
     assert tr in b.rescue_order
     assert any(c.kind == 'SAY' and 'did not' in c.detail for c in b.cards)
+
+
+def test_frontier_choice_prefers_big_unscanned_area_over_nearest():
+    """Fast human search: go where one stop thermally scans the most floor, not merely the nearest edge."""
+    b = Brain(12, 8, (1.0, 4.0))
+    b.grid.occ[:] = 0
+    b.grid.scanned[:] = True
+    ys, xs = np.mgrid[0:b.grid.rows, 0:b.grid.cols]
+    near = (xs >= 8) & (xs <= 10) & (ys >= 14) & (ys <= 17)        # small patch close to the robot (x 2-2.5 m)
+    far = (xs >= 30) & (xs <= 46) & (ys >= 4) & (ys <= 28)         # big unscanned room far to the east
+    b.grid.scanned[near | far] = False
+    mask = (~b.grid.scanned) & (b.grid.occ == 0)
+    here = b.grid.to_cell(1.0, 4.0)
+    dist = np.hypot(ys - here[0], xs - here[1]).astype(float)
+    nearest = np.unravel_index(np.argmin(np.where(mask, dist, np.inf)), dist.shape)
+    pick = b._best_frontier(mask, dist)
+    assert near[nearest]                                            # the old rule would take the small near patch
+    assert far[pick]                                                # the gain/cost rule heads for the big room

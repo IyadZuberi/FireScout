@@ -26,6 +26,7 @@ import numpy as np
 
 import audio
 import brain as B
+import model_client
 import report
 import scene
 import sensors
@@ -291,6 +292,7 @@ class BrainWorker(threading.Thread):
         self.s = sensors.Sensors(m, d, L, seed=seed)  # created on the main thread
         self.pending = None
         self.go = threading.Event()
+        self._stop_req = False
         self.ready = threading.Event()
         self.ready.set()
         self.lock = threading.Lock()
@@ -300,6 +302,11 @@ class BrainWorker(threading.Thread):
         self.ticks = 0
         self.lat: deque = deque(maxlen=300)
         self.b = B.Brain(L.width, L.height, L.start, weights_path=WEIGHTS)  # learning carries over between missions
+        self.b.model = model_client.make_client(os.environ.get('FIRESCOUT_MODEL', 'off'), self.b.sem_cfg)  # off | fake | local
+
+    def stop(self):
+        self._stop_req = True
+        self.go.set()
 
     def kick(self):
         """Main thread: read the sensors now, hand the observation to the brain thread."""
@@ -312,12 +319,16 @@ class BrainWorker(threading.Thread):
         while True:
             self.go.wait()
             self.go.clear()
+            if self._stop_req:
+                return
             o = self.pending
             with self.lock:
                 cmd = self.b.step(o)
                 labels = [blob_label(self.b, bl) for bl in self.b.last_blobs]
             self.lat.append(self.b.timings['total'])
             self.thermal_rgb = thermal_image(o.thermal, self.b.last_blobs, labels)
+            if self.b.model_image is None:   # desktop viewer: no night render, give the model the thermal view
+                self.b.model_image = self.thermal_rgb
             self.obs, self.cmd = o, cmd
             self.ticks += 1
             if self.use_rerun:

@@ -18,7 +18,7 @@ import modal
 HERE = os.path.dirname(os.path.abspath(__file__))
 image = (modal.Image.debian_slim(python_version='3.12')
          .apt_install('libosmesa6', 'libgl1', 'libglib2.0-0')
-         .pip_install('mujoco==3.3.7', 'numpy<2.3', 'opencv-python-headless')
+         .pip_install('mujoco==4.0.0', 'numpy==2.5.4', 'opencv-python-headless==5.0.0.93')  # same pins as requirements.txt; NOT yet run on Modal
          .env({'MUJOCO_GL': 'osmesa', 'PYOPENGL_PLATFORM': 'osmesa'})
          .add_local_dir(HERE, '/root/firescout', ignore=['web', '__pycache__', '*.rrd', '*.jsonl', 'assets/audio']))
 app = modal.App('firescout-offline', image=image)

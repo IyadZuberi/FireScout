@@ -35,7 +35,7 @@ Real prototype BOM estimate: ≈ $1.3k–2.3k, 3–5 kg (Jetson Orin Nano Super 
 5. Safety gate (fixed, never learned): no-go >250 °C; self-temp retreat; never-clear; low battery return; comms-loss → continue, store, return to last good comms; physical actions need IC approval.
 6. Decision card logged + shown on every replan/pin/retreat: time, trigger sensor + value + confidence, old vs new plan, cost delta, rule.
 
-Slow loop (~10 s, separate thread): METHANE from template; Gemma 4 E2B rewording optional (stretch). Offline (stretch): Gemini 4 Argon after-action review of video + log; Modal LoRA on saved IC feedback.
+Slow loop (~10 s, separate thread): METHANE from template; Gemma 4 E2B rewording optional (stretch).
 
 IC feedback ✅/❌ on pins → live calibration of casualty confidence (logistic/Bayesian update); stored as dataset.
 

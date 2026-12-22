@@ -22,6 +22,10 @@ MAX_RANGE = 6.0
 BREATH_RANGE = 3.0
 COMMS_RANGE = 9.0
 H, W = 120, 160
+BREATH_DROP0, BREATH_DROP1 = 0.05, 0.15   # per-sample dropout probability at contact / at BREATH_RANGE
+BREATH_PET = 0.45        # mean sample from a warm pet in the beam (weak, irregular breather)
+BREATH_VIB_P = 0.10      # chance a radiator/pipe in the beam produces a breathing-like sample
+BREATH_SPIKE_P, BREATH_SPIKE = 0.02, 0.35   # motion-artefact spikes
 
 
 @dataclass
@@ -127,6 +131,7 @@ class Sensors:
         surface = np.where(ids >= 0, self.geom_thing[np.clip(ids, 0, None)] < 0, True)
         pts = self.d.cam_xpos[self.cam] + (self._ray_cam * depth[..., None]) @ self.d.cam_xmat[self.cam].reshape(3, 3).T
         thermal = np.where(surface, np.maximum(thermal, self._heat_field(pts)), thermal)
+        thermal = np.minimum(thermal, 450.0)  # Lepton 3.5 saturates at ~450 C (low-gain scene range)
         thermal = cv2.GaussianBlur(thermal.astype(np.float32), (5, 5), 0)
         thermal = (thermal + self.rng.normal(0, 0.5, thermal.shape)).astype(np.float32)
         return thermal, depth
@@ -179,6 +184,8 @@ class Sensors:
             if th.kind != 'casualty' or not th.responsive or (t + 2.3 * i) % 7.0 >= 2.0:
                 continue
             p = self._thing_xy(i)
+            if p[0] < 0 or p[1] < 0:      # already walked out and handed to the crew: no longer in the building
+                continue
             dist = max(0.3, math.dist(xy, p))
             db = 70.0 - 20 * math.log10(dist) - (0.0 if self._los(xy, p) else 12.0) + float(self.rng.normal(0, 1))
             if db > 30.0:
@@ -191,30 +198,53 @@ class Sensors:
         pnt = np.array([a[0], a[1], z])
         vec = np.array([b[0] - a[0], b[1] - a[1], 0.0])
         dist = float(np.linalg.norm(vec))
+        if dist < 1e-6:
+            return True
         gid = np.array([-1], dtype=np.int32)
         hit = mujoco.mj_ray(self.m, self.d, pnt, vec / dist, None, 1, self.scout_body, gid)
         return hit < 0 or hit >= dist - 0.6 or self.geom_thing[gid[0]] >= 0
 
     def _breath(self, target):
+        """One 60 GHz micro-motion sample (0..1) for a beam aimed at `target` (true world xy).
+        People breathe (amplitude falls with range, with random dropouts); a warm pet looks like a weak, irregular
+        breather; radiators/pipes add vibration clutter; any sample may carry a motion-artefact spike.
+        The constants are modelling assumptions (see the BREATH_* knobs), not measurements."""
         rxy = self._robot_xy()
-        ok = False
+        tgt = np.array(target)
+        person_rng, best_other = None, 0.0
         for i, t in enumerate(self.layout.things):
-            if not t.breathing:
+            if t.breathing:
+                mode = 'person'
+            elif t.kind == 'decoy' and t.style in ('pet', 'radiator', 'pipe'):
+                mode = 'pet' if t.style == 'pet' else 'vib'
+            else:
                 continue
             # body = 1.7 m segment along its yaw; the radar beam (0.8 m footprint) must land on some part of it
             c = np.array(self._thing_xy(i))
-            ax = (0.0 if t.awake else 0.85) * np.array([math.cos(t.yaw), math.sin(t.yaw)])  # upright: a point
-            tgt = np.array(target)
+            ax = (0.0 if (t.awake or mode != 'person') else 0.85) * np.array([math.cos(t.yaw), math.sin(t.yaw)])
             k = float(np.clip(np.dot(tgt - c, ax) / max(1e-9, np.dot(ax, ax)), -1, 1))
             if np.linalg.norm(tgt - (c + k * ax)) > 0.8:
                 continue
             r = np.array(rxy)
             kr = float(np.clip(np.dot(r - c, ax) / max(1e-9, np.dot(ax, ax)), -1, 1))
             near_pt = tuple(c + kr * ax)  # closest body point to the robot
-            if math.dist(rxy, near_pt) <= BREATH_RANGE and (self._los(rxy, near_pt, 0.15) or
-                                                            self._los(rxy, near_pt, 0.3)):
-                ok = True
-        base = 0.85 if ok else 0.10
+            dist = math.dist(rxy, near_pt)
+            if dist > BREATH_RANGE or not (self._los(rxy, near_pt, 0.15) or self._los(rxy, near_pt, 0.3)):
+                continue
+            if mode == 'person':
+                person_rng = dist if person_rng is None else min(person_rng, dist)
+            elif mode == 'pet':
+                best_other = max(best_other, BREATH_PET * (1.0 - 0.3 * dist / BREATH_RANGE))
+            elif self.rng.random() < BREATH_VIB_P:
+                best_other = max(best_other, 0.5)
+        base = 0.10
+        if person_rng is not None:
+            # micro-Doppler amplitude falls with range (0.85 at contact -> ~0.60 at the limit); dropouts get likelier too
+            if self.rng.random() >= BREATH_DROP0 + (BREATH_DROP1 - BREATH_DROP0) * person_rng / BREATH_RANGE:
+                base = 0.85 * (1.0 - 0.3 * person_rng / BREATH_RANGE)
+        base = max(base, best_other)
+        if self.rng.random() < BREATH_SPIKE_P:
+            base += BREATH_SPIKE
         return float(np.clip(base + self.rng.normal(0, 0.05), 0, 1))
 
     def observe(self, want_breath_xy: tuple[float, float] | None = None) -> Observation:
@@ -227,7 +257,8 @@ class Sensors:
         thermal, depth = self._thermal_and_depth()
         pose = (xy[0] + float(self.rng.normal(0, 0.02)), xy[1] + float(self.rng.normal(0, 0.02)),
                 self._yaw() + float(self.rng.normal(0, 0.01)))
-        comms = not self.force_comms_drop and math.dist(xy, self.layout.start) <= COMMS_RANGE
+        reach = COMMS_RANGE - (0.0 if self._los(xy, self.layout.start, 0.3) else 2.0)
+        comms = not self.force_comms_drop and math.dist(xy, self.layout.start) <= reach
         return Observation(
             t=float(self.d.time), pose=pose, thermal=thermal, depth=depth, ranges=self._ranges(),
             gas_ppm=self._gas(xy), comms=comms, self_temp_c=self.self_temp, battery=self.battery,

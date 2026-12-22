@@ -18,3 +18,15 @@ Universal Base Characters*.zip
 firescout/assets/audio/_*.wav
 .playwright-mcp/
 firescout/calibrator_weights.json
+
+
+# local-only: temp-account doc, scratch logs, run outputs, handoffs
+*.docx
+*_tmp.txt
+results_old_backup.md
+firescout/runs/
+firescout-*handoff.md
+.pytest_cache/
+review*.png
+ref*.png
+firescout/CLAUDE.md

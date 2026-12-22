@@ -11,6 +11,8 @@ import math
 import cv2
 import numpy as np
 
+import semantic_policy as SP
+
 RES = 0.25
 NO_GO_C = 250.0
 AMBIENT_C = 20.0
@@ -393,6 +395,8 @@ BREATH_SAMPLES = 20  # ~1 s of radar micro-motion before deciding
 VERIFY_TIMEOUT = 15.0
 SELF_TEMP_LIMIT = 60.0
 SPEED = 0.4
+GAIN_R = 3.0              # m: floor one stop can thermally scan (camera useful range 4 m)
+TRAVEL_BIAS = 16.0        # cells (4 m): how much travel is accepted for a bigger payoff
 SLOW_SPEED = 0.2
 FAST_SPEED = 0.7          # known, scanned, cool route: move fast
 VOICE_MATCH_RAD = 0.35    # mic bearing within this of a warm track = that person is calling
@@ -401,6 +405,7 @@ WALL_Z, FURN_MIN_Z = 1.4, 0.1
 SPEAKER_RANGE = 5.0       # m: a 10 W speaker is understood through smoke at this range
 EVAC_MAX_C = 60.0         # a walking civilian's route must stay below this (measured) temperature
 EVAC_FIRE_CLEARANCE = 1.5
+GOAL_VERB = {'verify_track': 'check a possible person', 'explore_frontier': 'explore', 'hold': 'wait and watch'}
 SAY_TEXT = {
     'EVACUATE': 'This is the fire service. Stay low, keep one hand on the wall and walk out the way I came in. '
                 'Firefighters are at the door.',
@@ -502,6 +507,25 @@ class Brain:
         self.guard_stops = 0   # ticks where the proximity guard cut motion (shown in evaluation)
         self.rescue_order: list[Track] = []
         self._last_hear = -99.0
+        # local-model goal layer (off unless a client is attached): model proposes, code disposes
+        self.model = None                # model_client.ModelClient | None
+        self.model_image = None          # latest frame copy for the model, set by the caller
+        self.sem_cfg = SP.load_config()
+        self.sem_goal: SP.SemanticGoal | None = None
+        self.sem_source = 'rules'        # 'rules' | 'model' | 'fake'
+        self.sem_ms = 0.0
+        self.map_version = 0
+        self.fallbacks = 0
+        self._mv_known = 0
+        self._sem_pref: int | None = None
+        self._elig_since: dict[int, float] = {}
+        self._fb_last: dict[str, float] = {}
+        self._fb_t = -99.0
+        self._hold_t0: float | None = None
+        self._hold_block = -99.0
+        self._xy = start_xy
+        self._sem_rows: dict = {}
+        self._sem_last = None
         self.say_out: list[dict] = []   # speaker instructions for the world (sim) to deliver
         ys, xs = np.mgrid[0:self.grid.rows, 0:self.grid.cols]
         self._cx, self._cy = (xs + 0.5) * RES, (ys + 0.5) * RES
@@ -649,6 +673,11 @@ class Brain:
         # ---- map
         integrate_ranges(g, obs.pose, obs.ranges)
         g.occ[here] = 0
+        self._xy = (x, y)
+        known = int((g.occ != -1).sum())
+        if abs(known - self._mv_known) >= 25:   # materially new map: stale model goals can be told apart
+            self.map_version += 1
+            self._mv_known = known
         blobs = detect_blobs(obs.thermal, obs.depth, obs.pose)
         self.last_blobs = blobs
         for b in blobs:
@@ -674,6 +703,7 @@ class Brain:
         t1 = time.perf_counter()
 
         # ---- perception -> tracks
+        self._model_tick()
         self.tracker.update([b for b in blobs if b.kind == 'warm'], obs.t, obs.pose)
         self._hear(obs)
         vt = self.track(self.verify_id) if self.verify_id else None
@@ -712,7 +742,8 @@ class Brain:
                         self.verify_id = None
                         self.mode = 'EXPLORE'
             elif len(tr.hits) >= 3 and tr.conf >= VERIFY_CONF and self.verify_id is None \
-                    and self.mode != 'RETREAT' and tr.state == 'candidate'                     and self.t - self._verify_fail.get(tr.id, -99.0) >= 10.0:
+                    and self.mode != 'RETREAT' and tr.state == 'candidate' \
+                    and self.t - self._verify_fail.get(tr.id, -99.0) >= 10.0 and self._sem_allows(tr):
                 tr.state = 'verify'
                 self.verify_id = tr.id
                 self._verify_t0 = self.t
@@ -732,6 +763,7 @@ class Brain:
         if self._ticks % 10 == 1 and dist is not None:
             self.exit_path = unwind(parent, self.start_cell) if np.isfinite(dist[self.start_cell]) else None
             self._update_rescue(cost, dist, here)
+        self._model_submit()
         t3 = time.perf_counter()
         self.timings = {'map': (t1 - t0) * 1e3, 'perceive': (t2 - t1) * 1e3, 'plan': (t3 - t2) * 1e3,
                         'total': (t3 - t0) * 1e3}
@@ -857,6 +889,20 @@ class Brain:
                 return Command(0.0, 0.0, 0.0)
             return self._drive_to(self.start_cell, obs, cost, dist, parent)
 
+        # 2b. local-model goal 'hold' (below safety + IC, capped so a model can never stall the mission)
+        sg = self.sem_goal if self.sem_source != 'rules' else None
+        if sg is not None and sg.name == 'hold' and self.t >= self._hold_block:
+            if self._hold_t0 is None:
+                self._hold_t0 = self.t
+            if self.t - self._hold_t0 <= self.sem_cfg['max_hold_s']:
+                self.mode, self.path = 'MODEL_HOLD', []
+                return Command(0.0, 0.0, 0.0)
+            self._hold_t0, self._hold_block = None, self.t + 30.0
+            self.sem_goal = None
+            self._fallback('hold_cap')
+        else:
+            self._hold_t0 = None
+
         # 3. verify uncertain casualty (second look + radar breath check)
         vt = self.track(self.verify_id) if self.verify_id else None
         if vt is not None and vt.state in ('pinned', 'rejected'):
@@ -900,15 +946,25 @@ class Brain:
                               'ic-priority-area')
                     self.ic_area = None
             hint = self.voice_hint if self.voice_hint and self.t - self.voice_hint[3] < VOICE_MEMORY_S else None
-            if hint is not None and goal_mask.any():
+            model_target = None
+            sg = self.sem_goal if self.sem_source != 'rules' else None
+            if sg is not None and sg.name == 'explore_frontier':
+                c = self._sem_cell(sg, goal_mask)
+                if c is not None:
+                    model_target = c
+                else:  # the frontier moved or became unreachable/no-go while the model was thinking
+                    self.sem_goal, self.sem_source = None, 'rules'
+                    self._fallback('target_invalid')
+            if model_target is not None:
+                target = model_target
+            elif hint is not None and goal_mask.any():
                 ang = np.arctan2(self._cy - hint[1], self._cx - hint[0])
                 score = np.where(goal_mask, dist + 8.0 * (1 - np.cos(ang - hint[2])), np.inf)
                 target = tuple(int(v) for v in np.unravel_index(np.argmin(score), dist.shape))
             elif self.goal is not None and goal_mask[self.goal]:
                 target = self.goal
             elif goal_mask.any():
-                target = tuple(int(v) for v in np.unravel_index(np.argmin(np.where(goal_mask, dist, np.inf)),
-                                                                 dist.shape))
+                target = self._best_frontier(goal_mask, dist)
             else:
                 target = None
             if target is not None:
@@ -932,6 +988,171 @@ class Brain:
             self.mode = 'HOLD'
         self.path = []
         return Command(0.0, 0.0, 0.0)
+
+    # ------------------------------------------------------------ local-model goal layer
+    def _fallback(self, why: str, extra: str = '') -> None:
+        self.fallbacks += 1
+        self._fb_t = self.t
+        if self.t - self._fb_last.get(why, -99.0) >= 5.0:
+            self._fb_last[why] = self.t
+            self.emit('MODEL', 'model', f'{why} {extra}'.strip(), 'using the rule-based controller', 'fallback=rules')
+
+    def _track_ok(self, tr: Track) -> bool:
+        return (tr.kind == 'warm' and tr.state == 'candidate' and len(tr.hits) >= 3 and tr.conf >= VERIFY_CONF
+                and self.verify_id is None and self.mode != 'RETREAT'
+                and self.t - self._verify_fail.get(tr.id, -99.0) >= 10.0
+                and self._dist is not None and self._near(tr.xy, self._dist) is not None)
+
+    def _sem_target_ok(self, goal) -> bool:
+        if goal.name == 'verify_track':
+            tr = self.track(int(goal.target_id.split('#')[1]))
+            return tr is not None and self._track_ok(tr)
+        if goal.name == 'explore_frontier':
+            if self._dist is None:
+                return False
+            fm = np.zeros(self._dist.shape, bool)
+            for c in frontiers(self.grid):
+                fm[c] = True
+            return self._sem_cell(goal, fm & np.isfinite(self._dist)) is not None
+        return True
+
+    def _sem_cell(self, goal, mask):
+        """Nearest reachable cell in `mask` within 1 m of where the model's target was: the frontier may have moved a
+        little while the model thought, but a target that really vanished must fail."""
+        near = mask & (np.hypot(self._cx - goal.xy[0], self._cy - goal.xy[1]) <= 1.0)
+        if not near.any():
+            return None
+        return tuple(int(v) for v in np.unravel_index(np.argmin(np.where(near, self._dist, np.inf)), near.shape))
+
+    def _sem_options(self) -> dict[str, dict]:
+        """What the model may pick from: eligible tracks and spread-out reachable frontiers. Brain ids + map xy only."""
+        rows: dict[str, dict] = {}
+        x, y = self._xy
+        for tr in self.tracker.tracks:
+            if self._track_ok(tr):
+                rows[f'track#{tr.id}'] = {
+                    'id': f'track#{tr.id}', 'kind': 'track', 'xy': [round(tr.xy[0], 1), round(tr.xy[1], 1)],
+                    'temp_c': round(float(np.median(tr.temps)), 1), 'conf': round(tr.conf, 2),
+                    'breath': None if tr.breath is None else round(tr.breath, 2),
+                    'size_m': [round(tr.width_m, 1), round(tr.height_m, 1)],
+                    'dist_m': round(math.dist((x, y), tr.xy), 1)}
+        for k in sorted((k for k in rows if k.startswith('track#')), key=lambda k: -rows[k]['conf'])[4:]:
+            del rows[k]   # menu is capped: the 4 most person-like tracks
+        if self._dist is not None:
+            cand = sorted((c for c in frontiers(self.grid) if np.isfinite(self._dist[c])
+                           and math.dist(self.grid.to_world(*c), (x, y)) > 0.6), key=lambda c: self._dist[c])
+            picked: list = []
+            for c in cand:
+                w = self.grid.to_world(*c)
+                if all(math.dist(w, self.grid.to_world(*p)) >= 2.0 for p in picked):
+                    picked.append(c)
+                if len(picked) >= self.sem_cfg['max_options']:
+                    break
+            for k, c in enumerate(picked, 1):
+                w = self.grid.to_world(*c)
+                rows[f'F{k}'] = {'id': f'F{k}', 'kind': 'frontier', 'xy': [round(w[0], 1), round(w[1], 1)],
+                                 'path_m': round(float(self._dist[c]) * RES, 1)}
+        return rows
+
+    def _sem_allows(self, tr: Track) -> bool:
+        """Rule-based verify start, held back briefly so a healthy model can choose WHICH candidate goes first."""
+        if self._sem_pref is not None:
+            return self._sem_pref == tr.id
+        if self.model is None or self.t - self._fb_t < 10.0:
+            return True
+        return self.t - self._elig_since.setdefault(tr.id, self.t) >= self.sem_cfg['defer_s']
+
+    def _model_tick(self) -> None:
+        """Collect a finished model answer, validate it against the live state, keep it only while valid."""
+        self._sem_pref = None
+        m = self.model
+        if m is None:
+            return
+        res = m.take()
+        if res is not None:
+            if res.error:
+                goal, why = None, res.error
+            else:
+                goal, why = SP.parse(res.text, res.options,
+                                     res.map_version, res.t, self.sem_cfg, res.req_id)
+            if goal is None:
+                self.sem_goal = None
+                self._fallback(why, repr((res.text or '')[:70]) if not res.error else '')
+            else:
+                if not goal.rationale:   # the model only names the target; the reason is built from that option's own sensor data
+                    goal.rationale = self._why(goal)
+                    goal.evidence_ids = goal.evidence_ids or ([goal.target_id] if goal.target_id else [])
+                self.sem_goal, self.sem_ms = goal, res.ms
+                same = (self._sem_last is not None and self._sem_last[0] == goal.name and self.t - self._sem_last[2] < 20.0
+                        and (goal.xy is None or self._sem_last[1] is None or math.dist(goal.xy, self._sem_last[1]) < 2.0))
+                if not same:   # log a model choice when it CHANGES, not every refresh
+                    self._sem_last = (goal.name, goal.xy, self.t)
+                    self.emit('MODEL', f'{m.source} {res.ms:.0f}ms',
+                              f'chose to {GOAL_VERB[goal.name]}: {goal.rationale}',
+                              'investigating this first (evidence ' + (','.join(goal.evidence_ids) or 'none') + ')', f'{m.source}-goal')
+        g = self.sem_goal
+        self.sem_source = 'rules'
+        if g is None:
+            return
+        if g.name == 'verify_track':
+            tid = int(g.target_id.split('#')[1])
+            tr = self.track(tid)
+            if self.verify_id == tid:      # being carried out: let the existing verify logic finish it
+                self.sem_source = m.source
+                return
+            if tr is not None and tr.state in ('verify', 'pinned', 'rejected'):
+                self.sem_goal = None       # done (or no longer a candidate): not a failure
+                return
+        why = SP.check(g, self.t, self.map_version, self.sem_cfg, self._sem_target_ok)
+        if why:
+            self.sem_goal = None
+            if not (why == 'target_invalid' and g.name == 'explore_frontier'):   # frontier reached/explored = goal done
+                self._fallback(why)
+            return
+        self.sem_source = m.source
+        if g.name == 'verify_track':
+            self._sem_pref = int(g.target_id.split('#')[1])
+
+    def _why(self, goal) -> str:
+        r = self._sem_rows.get(goal.target_id or '')
+        if r is None:
+            return 'no target'
+        if r['kind'] == 'track':
+            return (f"warm body-shaped blob {r['temp_c']:.0f}C, {r['size_m'][0]}x{r['size_m'][1]} m, "
+                    f"person-likelihood {r['conf']:.2f}, {r['dist_m']} m away")
+        return f"unexplored area {r['path_m']} m away"
+
+    def _model_submit(self) -> None:
+        m = self.model
+        if m is None or m.busy() or self._ticks % self.sem_cfg['submit_every_ticks'] != 0:
+            return
+        opts = self._sem_options()
+        if not opts:
+            return
+        voice = None
+        if self.voice_hint and self.t - self.voice_hint[3] < VOICE_MEMORY_S:
+            voice = {'bearing_deg': round(math.degrees(self.voice_hint[2])),
+                     'age_s': round(self.t - self.voice_hint[3], 1)}
+        pct = 100.0 * (self.grid.scanned & (self.grid.occ == 0)).sum() / max(1, (self.grid.occ == 0).sum())
+        allowed = (['verify_track'] if any(k.startswith('track#') for k in opts) else []) \
+            + (['explore_frontier'] if any(k.startswith('F') for k in opts) else []) + ['hold']
+        summary = {'t': round(self.t, 1), 'mode': self.mode, 'radio': self._comms, 'scanned_pct': round(float(pct)),
+                   'voice': voice, 'allowed_goals': allowed, 'options': list(opts.values())}
+        img = None if self.model_image is None else self.model_image.copy()
+        self._sem_rows = opts
+        m.submit(summary, img, self.map_version, self.t, {k: tuple(v['xy']) for k, v in opts.items()})
+
+    def _best_frontier(self, goal_mask, dist):
+        """Fast human search: the frontier whose arrival thermally scans the most new floor per cell of travel
+        (information gain / cost). Silent people cannot be heard, so thermal coverage is what finds them."""
+        g = self.grid
+        unscanned = ((~g.scanned) & (g.occ != 1)).astype(np.float32)
+        k = 2 * int(GAIN_R / RES) + 1
+        gain = cv2.boxFilter(unscanned, -1, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+        score = np.where(goal_mask, gain / (dist + TRAVEL_BIAS), -np.inf)
+        if not np.isfinite(score).any() or float(score.max()) <= 0.0:   # nothing to gain: fall back to nearest
+            return tuple(int(v) for v in np.unravel_index(np.argmin(np.where(goal_mask, dist, np.inf)), dist.shape))
+        return tuple(int(v) for v in np.unravel_index(np.argmax(score), score.shape))
 
     def _coolest(self, here):
         g = self.grid

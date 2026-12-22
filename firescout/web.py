@@ -288,6 +288,9 @@ class Sim:
                 'robot_room': self.room_of((rx, ry)),
                 'radar': [_r(v, 2) for v in o.ranges],
                 'guard_stops': b.guard_stops,
+                'model': {'source': b.sem_source, 'on': b.model is not None and b.model.source, 'ms': _r(b.sem_ms, 0),
+                          'loading': bool(getattr(b.model, '_loading', False)),
+                          'fallbacks': b.fallbacks, 'goal': b.sem_goal and [b.sem_goal.name, b.sem_goal.target_id, b.sem_goal.rationale]},
                 'voice': (list(map(_r, b.voice_hint[:3])) if b.voice_hint and b.t - b.voice_hint[3] < 4 else None),
                 'cards': new_cards,
                 'obs': {'self_temp': _r(o.self_temp_c, 0), 'battery': _r(o.battery), 'co': _r(o.gas_ppm, 0),
@@ -319,20 +322,41 @@ class Sim:
         enc = lambda im: cv2.imencode('.jpg', cv2.cvtColor(im, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
         self.feeds['colour'] = enc(colour)
         self.feeds['night'] = enc(night)
+        self.w.b.model_image = night   # frame for the local model (copied by the brain at submit time)
         if self.w.thermal_rgb is not None:
             self.feeds['thermal'] = enc(self.w.thermal_rgb)
         with self.w.lock:
             mp = R.map_image(self.w.b, self.rooms)
             g = self.w.b.grid
-            fog = ((~g.scanned) & (g.occ != 1)).astype(np.uint8)[::-1] * 170   # alpha: unexplored = dark
+            occ, sc = g.occ, g.scanned
+            sem = self.w.b.semantic()
+            a = np.zeros(occ.shape, np.uint8)
+            a[(occ != 1) & ~sc] = 120                    # radar-mapped floor not yet searched for people: dim
+            a[(occ == -1) & ~sc] = 235                   # never sensed: dark
+            wash = (occ == 0) & sc                       # searched with the thermal camera: cleared
+            a[wash] = 26
+            know = np.empty(occ.shape + (3,), np.uint8)
+            know[:] = (14, 16, 22)
+            know[occ == 0] = (30, 46, 58)
+            know[wash] = (46, 96, 112)
+            know[sem == 2] = (150, 108, 70)
+            know[sem == 1] = (232, 232, 228)
+            know[g.heat > B.NO_GO_C] = (235, 70, 40)
+            fog, washf = a[::-1], wash[::-1]
         self.feeds['map'] = enc(mp)
         rgba = np.zeros(fog.shape + (4,), np.uint8)
         rgba[..., :3] = (8, 9, 12)
+        rgba[washf, :3] = (95, 211, 255)       # cool tint on cleared floor
         rgba[..., 3] = fog
         self.feeds['fog'] = cv2.imencode('.png', cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA))[1].tobytes()
+        self.feeds['know'] = cv2.imencode('.png', cv2.cvtColor(np.ascontiguousarray(know[::-1]), cv2.COLOR_RGB2BGR))[1].tobytes()
 
     def close(self):
+        self.w.stop()
+        self.w.join(2.0)
         self.feed_r.close()
+        if not self.w.is_alive():
+            self.w.s.r.close()
 
 
 # ==================================================================== HTTP
@@ -350,42 +374,6 @@ class App:
         self.seq = 0
 
 
-VLA_MODELS = [m for m in (os.environ.get('GEMINI_VLA_MODEL'), 'gemini-robotics-er-1.5-preview', 'gemini-2.5-flash') if m]
-VLA_PROMPT = ('You are an advisory vision assistant for a fire-service Incident Commander. The image is from a search robot '
-              'inside a burning building ({feed} camera). In at most 3 short lines say: any people (position in frame, posture, '
-              'whether they look conscious), fire or heat, and obstacles or hazards. If unsure say so. No speculation.')
-
-
-def ask_vla(app: 'App', feed: str) -> dict:
-    """Advisory only: a cloud vision-language model describes the robot's current frame for the IC.
-    Runs on the HTTP thread, never touches the robot's decisions, and fails soft without internet or a key."""
-    key = os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY')
-    if not key:
-        return {'ok': False, 'text': 'AI advisory is off: set GEMINI_API_KEY on this laptop and restart.'}
-    img = app.feeds.get(feed if feed in ('thermal', 'night', 'colour') else 'thermal')
-    if not img:
-        return {'ok': False, 'text': 'No camera frame yet.'}
-    try:
-        from google import genai
-        from google.genai import types
-        client = genai.Client(api_key=key)
-        err = ''
-        for model in VLA_MODELS:
-            try:
-                t0 = time.perf_counter()
-                r = client.models.generate_content(
-                    model=model, contents=[types.Part.from_bytes(data=img, mime_type='image/jpeg'),
-                                           VLA_PROMPT.format(feed=feed)],
-                    config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=200))
-                return {'ok': True, 'text': (r.text or '').strip(), 'model': model,
-                        'ms': round((time.perf_counter() - t0) * 1000)}
-            except Exception as e:  # noqa: BLE001 - try the next model
-                err = str(e)[:160]
-        return {'ok': False, 'text': f'AI advisory failed: {err}'}
-    except ImportError:
-        return {'ok': False, 'text': 'AI advisory needs: pip install google-genai'}
-
-
 def make_handler(app: App):
     class H(SimpleHTTPRequestHandler):
         def __init__(self, *a, **k):
@@ -393,6 +381,10 @@ def make_handler(app: App):
 
         def log_message(self, *a):
             pass
+
+        def end_headers(self):
+            self.send_header('Cache-Control', 'no-cache')   # a stale cached console must never hide a fix
+            super().end_headers()
 
         def _send(self, body: bytes, ctype: str, code=200):
             self.send_response(code)
@@ -421,7 +413,7 @@ def make_handler(app: App):
             if p.startswith('/feed/'):
                 body = app.feeds.get(p[6:].split('.')[0])
                 name = p[6:].split('.')[0]
-                ctype = 'image/png' if name == 'fog' else 'image/jpeg'
+                ctype = 'image/png' if name in ('fog', 'know') else 'image/jpeg'
                 return self._send(body, ctype) if body else self._send(b'', ctype, 404)
             if p.startswith('/assets/'):
                 fp = os.path.normpath(os.path.join(HERE, p.lstrip('/')))
@@ -433,17 +425,6 @@ def make_handler(app: App):
             return super().do_GET()
 
         def do_POST(self):
-            if urlparse(self.path).path == '/api/vla':
-                ok_hosts = (f'localhost:{self.server.server_port}', f'127.0.0.1:{self.server.server_port}')
-                origin = self.headers.get('Origin', '')
-                if self.headers.get('Host', '') not in ok_hosts or (origin and origin.split('//', 1)[-1] not in ok_hosts):
-                    return self._send(b'forbidden', 'text/plain', 403)   # only the console page may spend AI credits
-                n = min(int(self.headers.get('Content-Length', 0) or 0), 256)
-                try:
-                    feed = json.loads(self.rfile.read(n) or b'{}').get('feed', 'thermal')
-                except (json.JSONDecodeError, AttributeError):
-                    feed = 'thermal'
-                return self._send(json.dumps(ask_vla(app, str(feed))).encode(), 'application/json')
             # only the console page itself may command the robot (blocks cross-site requests from other tabs)
             origin = self.headers.get('Origin', '')
             host = self.headers.get('Host', '')
@@ -471,6 +452,7 @@ def clean_scenario(c: dict) -> dict:
 
 def serve(cfg, port=8765, quit_after=None):
     app = App(cfg)
+    ThreadingHTTPServer.request_queue_size = 128   # the page loads ~20 modules at once; the default backlog of 5 refused some while the model loaded
     srv = ThreadingHTTPServer(('127.0.0.1', port), make_handler(app))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f'FireScout IC Console: http://localhost:{port}', flush=True)

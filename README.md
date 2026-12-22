@@ -59,6 +59,26 @@ Rescue priority is for the BA crew, **not clinical triage** (UK guidance: extric
 P1 = breathing and silent, or in a hazardous spot (< 3 m from fire, > 60 C, CO > 400 ppm, O2 < 17%) · P2 = breathing,
 calling out, survivable spot · possible = warm and body-shaped, breathing not yet confirmed (crew must check).
 
+## Local model goal layer (optional)
+
+`FIRESCOUT_MODEL=off|fake|local python web.py`. A small local vision-language model (Qwen3-VL-2B, SmolVLM2 fallback;
+`policy_config.json`) gets a compact sensor summary plus the night-vision frame and picks **what to investigate next**
+from a whitelist (`verify_track`, `explore_frontier`, `hold`). Code still owns velocity, paths, PIN, retreat and speech.
+
+- Order of authority: safety gate (RETREAT) > IC STOP/RECALL > model goal > rule-based planner.
+- The model never sets speed, never PINs, never speaks, never calls an area clear. Forbidden fields are rejected.
+- A goal is used only if it parses, names an offered target, is fresh (8 s), and still valid on the robot's own map.
+  Otherwise the decision log shows `fallback=rules` with the reason - a model decision is never faked.
+- `fake` is an offline test double and is labelled `fake` everywhere. Only `local` is shown as `model`.
+- No cloud service is called anywhere: the robot, the model and the dashboard all run on this laptop.
+
+Measured on the demo laptop (RTX A2000 8 GB, Windows, MuJoCo + browser console running):
+Qwen3-VL-2B, bf16, one forward pass over a numbered menu (the model answers with one digit, so output is always a valid goal):
+model latency **p50 0.42 s / p95 1.3 s**, brain loop unchanged (p50 ~4 ms), peak VRAM 4.3 GB (5.6 GB of 8 GB used with the sim up),
+12 of 12 live replies valid. Paired held-out floors (16 floors, 18 casualties): rules only 7/18 found (39%, 2 false pins);
+with the model layer (offline test double) 9/18 (50%, 0 false pins). Real-model paired eval so far: 2 floors only - not enough to
+claim a gain. Small samples; wide uncertainty.
+
 ## Fits the brief
 
 | Brief | FireScout |
